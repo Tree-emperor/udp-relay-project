@@ -1,0 +1,4 @@
+Win7 middle-layer protocol round (2026-11-28 draft)
+Config ACK: True; Inject ACK+RESULT: True
+Forwarded datagrams: 5
+Forward elapsed us: Min=7.900 Mean=26.480 Max=46.100

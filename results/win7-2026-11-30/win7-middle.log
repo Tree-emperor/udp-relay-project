@@ -1,0 +1,10 @@
+Timer=QueryPerformanceCounter; frequency=10000000 Hz
+dummy 127.0.0.1:50000 -> 127.0.0.1:51000
+real  127.0.0.1:50001 -> 127.0.0.1:51001
+virtual 127.0.0.1:50002 -> 127.0.0.1:51002
+window=64 timeout=300 ms. Ctrl+C to stop.
+Forwarded dummy/snr-delay-config seq=0 from 127.0.0.1:51000 -> virtual(127.0.0.1:51002) seq=0; local elapsed=0.046100 ms
+Forwarded virtual/ack seq=0 from 127.0.0.1:51002 -> dummy(127.0.0.1:51000) seq=0; local elapsed=0.029900 ms
+Forwarded dummy/payload-inject seq=1 from 127.0.0.1:51000 -> virtual(127.0.0.1:51002) seq=1; local elapsed=0.035400 ms
+Forwarded virtual/ack seq=1 from 127.0.0.1:51002 -> dummy(127.0.0.1:51000) seq=1; local elapsed=0.013100 ms
+Forwarded virtual/result seq=2 from 127.0.0.1:51002 -> dummy(127.0.0.1:51000) seq=2; local elapsed=0.007900 ms

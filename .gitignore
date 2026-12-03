@@ -4,3 +4,6 @@
 /.workbuddy/
 **/runs/
 *.tmp
+/crosslink/A_本机/*.exe
+/crosslink/B_虚拟节点/*.exe
+/crosslink/*.zip
