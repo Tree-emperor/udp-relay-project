@@ -8,11 +8,12 @@ try {
     if ($addr.AddressFamily -ne 'InterNetwork' -or $addr.ToString() -ne $peer) { throw 'IPv4 格式错误' }
     $bind = if ($peer -eq $loop) { $loop } else { '0.0.0.0' }
     $dir = New-Item -ItemType Directory -Force -Path ("runs\"+(Get-Date -Format yyyyMMdd-HHmmss-fff))
-    $u = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,51001))
-    $m = Start-Process .\udp_test.exe -WindowStyle Hidden -PassThru -ArgumentList "--real-local=${loop}:50001 --real-peer=${loop}:51001 --virtual-local=${bind}:50002 --virtual-peer=${peer}:51002" -RedirectStandardOutput "$dir\middle.log" -RedirectStandardError "$dir\error.log"
+    $u = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,0))
+    $probePort = $u.Client.LocalEndPoint.Port
+    $m = Start-Process .\udp_test.exe -WindowStyle Hidden -PassThru -ArgumentList "--real-local=${loop}:50001 --real-peer=${loop}:$probePort --virtual-local=${bind}:50002 --virtual-peer=${peer}:51002" -RedirectStandardOutput "$dir\middle.log" -RedirectStandardError "$dir\error.log"
     Start-Sleep -Milliseconds 500
     Write-Host "日志 $dir"
-    if ($m.HasExited) { throw '启动失败，请查 error.log 和端口占用。' }
+    if ($m.HasExited) { throw '启动失败，请关闭重复的测试窗口，检查 UDP 50000、50001、50002 和 error.log。' }
     [void](Read-Host "确认 OMNeT++ 监听 ${peer}:51002 后按回车发一包")
     $tx = [byte[]]::new(77)
     $tx[0] = 0x40
