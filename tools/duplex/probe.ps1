@@ -54,8 +54,8 @@ try {
     $addr = [Net.IPAddress]::Parse($peer)
     if ($addr.AddressFamily -ne 'InterNetwork' -or $addr.ToString() -ne $peer) { throw 'IPv4 格式错误' }
     $bind = if ($peer -eq $loop) { $loop } else { '0.0.0.0' }
-    $value = (Read-Host '粘贴完整 75 字节项目报文 HEX，或输入二进制文件的完整路径（不含网口头）').Trim().Trim('"')
-    if ([IO.File]::Exists($value)) {
+    $value = (Read-Host '回车发送三条内置假负载指令。仅普通业务模式输入 75 字节 HEX 或文件路径').Trim().Trim('"')
+    if (!$value) { $body = $null } elseif ([IO.File]::Exists($value)) {
         if ((Get-Item -LiteralPath $value).Length -ne 75) { throw '文件必须恰好 75 字节。' }
         $body = [IO.File]::ReadAllBytes($value)
     } else {
@@ -63,16 +63,77 @@ try {
         if ($hex -notmatch '^[0-9a-f]{150}$') { throw '请输入 150 个十六进制字符，可用空格或连字符分隔，或检查文件路径。' }
         $body = [byte[]](0..74 | ForEach-Object { [Convert]::ToByte($hex.Substring(2*$_,2),16) })
     }
-    if ($body.Length -ne 75) { throw '项目报文长度错误。' }
+    if ($value -and $body.Length -ne 75) { throw '项目报文长度错误。' }
     $dir = New-Item -ItemType Directory -Force -Path ("runs\"+(Get-Date -Format yyyyMMdd-HHmmss-fff))
     $u = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,0))
     $probePort = $u.Client.LocalEndPoint.Port
     Assert-FreePorts
-    $m = Start-Process .\udp_test.exe -WindowStyle Hidden -PassThru -ArgumentList "--real-local=${loop}:50001 --real-peer=${loop}:$probePort --virtual-local=${bind}:50002 --virtual-peer=${peer}:51002" -RedirectStandardOutput "$dir\middle.log" -RedirectStandardError "$dir\error.log"
+    $route = if ($value) { "--real-peer=${loop}:$probePort" } else { "--dummy-peer=${loop}:$probePort --real-peer=${loop}:$probePort" }
+    $m = Start-Process .\udp_test.exe -WindowStyle Hidden -PassThru -ArgumentList "--real-local=${loop}:50001 $route --virtual-local=${bind}:50002 --virtual-peer=${peer}:51002" -RedirectStandardOutput "$dir\middle.log" -RedirectStandardError "$dir\error.log"
     Start-Sleep -Milliseconds 500
     Write-Host "日志 $dir"
     if ($m.HasExited) { throw '启动失败，请关闭重复的测试窗口，检查 UDP 50000、50001、50002 和 error.log。' }
-    [void](Read-Host "确认 OMNeT++ 监听 ${peer}:51002 后按回车发一包")
+    [void](Read-Host "确认 OMNeT++ 监听 ${peer}:51002 后按回车开始发送")
+    if (!$value) {
+        function Trace-Load($msg) {
+            $msg | Tee-Object "$dir\probe.log" -Append | Out-Host
+        }
+        function U16($b,$i) { return ([int]$b[$i]*256 + $b[$i+1]) }
+        $samples = @(
+            '08 00 02 00 15 12 07 10 08 10 09 10 0A 10 0B 10 0C 10 0D 20 0E 20 0F 20 10 20 11 20 12 20 13 30 14 30 15 30 16 30 17 30 18 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00'
+            '10 01 02 00 01 00 00 12 07 B4 B0 08 B4 B0 09 B4 B0 0A B4 B0 0B B4 B0 0C B4 B0 0D B4 B0 0E B4 B0 0F B4 B0 10 B4 B0 11 B4 B0 12 B4 B0 13 B4 B0 14 B4 B0 15 B4 B0 16 B4 B0 17 B4 B0 18 B4 B0 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00'
+            '18 02 02 00 19 09 0A 3C 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 42 00 00 00 00 00 00 00 00 00 00'
+        )
+        Trace-Load '假负载模式。按原样发送分簇、链路参数、9 → 10 业务。分簇表全为成员。'
+        foreach ($line in $samples) {
+            $tx = [byte[]]($line.Split(' ') | ForEach-Object { [Convert]::ToByte($_,16) })
+            $req = $tx[0] -shr 3
+            $id = U16 $tx 3
+            $ack = $false
+            $results = @{}
+            [void]$u.Send($tx,77,$loop,50000)
+            Trace-Load "TX request=$req id=$id $line"
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            while ($true) {
+                if ($m.HasExited) { throw '中间层已退出，请查 error.log。' }
+                if ($clock.Elapsed.TotalSeconds -gt 180) {
+                    if ($ack) { throw '业务已受理，未收到匹配的 RESULT，交付未验证。' }
+                    throw "未收到匹配 ACK id=$id，停止后续指令。"
+                }
+                if (!$u.Client.Poll(200000,'SelectRead')) { continue }
+                $from = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+                $b = $u.Receive([ref]$from)
+                Trace-Load "RX $([BitConverter]::ToString($b))"
+                if ($from.Port -ne 50000 -or $b.Length -ne 77 -or $b[2] -ne 2) { continue }
+                $kind = $b[0] -band 248
+                if ($kind -eq 160 -and (U16 $b 3) -eq $id -and $b[5] -eq $req -and !$ack) {
+                    $records = U16 $b 7
+                    Trace-Load "INTERFACE OK 双向已通。ACK id=$id status=$($b[6]) records=$records"
+                    if ($b[6] -ne 0) { throw "对方未成功执行指令 $id，停止后续指令。" }
+                    if ($req -ne 3) {
+                        if ($records -ne 18) { throw '配置生效记录数应为 18。' }
+                        break
+                    }
+                    if ($records -ne 0 -or $b[9] -ne 9) { throw '注入 ACK 的记录数或源 ID 不符。' }
+                    $flow = U16 $b 10
+                    $ack = $true
+                    Trace-Load "ACK 3/3 PASS。业务序号 $flow，等待交付结果。"
+                } elseif ($kind -eq 168 -and $req -eq 3 -and $b[3] -eq 9) {
+                    $results[(U16 $b 6)] = $b
+                }
+                if ($ack -and $results.ContainsKey($flow)) {
+                    $r = $results[$flow]
+                    if ($r[4] -ne 10 -or $r[5] -ne 10 -or $r[8] -ne 60) { throw 'RESULT 接收节点、目的或长度不符。' }
+                    for ($i=0; $i -lt 60; $i++) {
+                        if ($r[9+$i] -ne $tx[8+$i]) { throw "业务内容不一致，偏移 $i。" }
+                    }
+                    Trace-Load "DELIVERY PASS 9 -> 10 flow=$flow length=60 bytes=PASS"
+                    exit 0
+                }
+            }
+        }
+    }
+
     $tx = [byte[]]::new(77)
     $tx[0] = 0x40
     [Array]::Copy($body,0,$tx,2,75)
@@ -94,7 +155,7 @@ try {
         Write-Host '收到其他包，请核对网口头。'
     }
     throw '超时未收到虚拟侧普通业务。检查两端日志后重试。'
-} catch { Write-Host $_ -ForegroundColor Red; exit 1 }
+} catch { Write-Host $_ -ForegroundColor Red; if ($dir) { "$_" | Out-File "$dir\probe.log" -Append }; exit 1 }
 finally {
     if ($m -and !$m.HasExited) { $m.Kill(); $m.WaitForExit() }
     if ($u) { $u.Close() }
