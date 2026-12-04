@@ -78,8 +78,19 @@ try {
         $hex = $hex -replace '[ -]', ''
         return ,([byte[]](0..($hex.Length/2-1) | ForEach-Object { [Convert]::ToByte($hex.Substring(2*$_,2),16) }))
     }
+    function Send-Dummy($tx,$seq) {
+        $req = [int]$tx[0] -shr 3
+        if ($req -notin 1,2,3 -or $tx[2] -ne 2) { throw '须为来源 00、类型 001/010/011、执行侧 02' }
+        $id = U16 $tx 3
+        if ($sent.ContainsKey("$req/$id")) { Write-Warning "重复编号 $id，按原号发送，对端可能去重。" }
+        Put16 $tx 0 (($req -shl 11) -bor $seq)
+        [void]$u.Send($tx,77,$loop,50000)
+        $sent["$req/$id"] = $true
+        Show "TX 假负载 类型=$req 编号=$id HEX $([BitConverter]::ToString($tx))"
+        return (($seq+1) -band 2047)
+    }
     function Menu {
-        Write-Host '输入后按回车：1 假负载三条指令（会改场景） | 2 实物普通业务 | Q 退出'
+        Write-Host '输入后按回车：1 自填假负载 | 2 实物普通业务 | 3 内置三条连发（会改场景） | Q 退出'
     }
     function Receive-Frame($b,$port) {
         $hex = [BitConverter]::ToString($b)
@@ -140,41 +151,44 @@ try {
         $text = $read.GetAwaiter().GetResult()
         if ($null -eq $text -or $text.Trim() -eq 'q') { break }
         $value = $text.Trim().Trim('"')
-        if ($value -eq '1') {
-            $needBody = $false
+        if ($value -eq '3' -and !$needBody) {
+            # Skip IDs used by manually submitted commands.
+            while ($round -le 65510 -and ($sent.ContainsKey("1/$(21+$round)") -or
+                $sent.ContainsKey("2/$(1+$round)") -or $sent.ContainsKey("3/$(25+$round)"))) { $round++ }
             if ($round -gt 65510) { Show '指令号用尽，请双方重置会话。'; break }
             foreach ($sample in $samples) {
                 $tx = HexBytes $sample
-                $req = [int]$tx[0] -shr 3
-                $id = (U16 $tx 3) + $round
-                Put16 $tx 3 $id
-                Put16 $tx 0 (($req -shl 11) -bor $dummySeq)
-                [void]$u.Send($tx,77,$loop,50000)
-                $sent["$req/$id"] = $true
-                $dummySeq = ($dummySeq+1) -band 2047
-                Show "TX 假负载 类型=$req 编号=$id HEX $([BitConverter]::ToString($tx))"
+                Put16 $tx 3 ((U16 $tx 3) + $round)
+                $dummySeq = Send-Dummy $tx $dummySeq
             }
             $round++
             Menu
-        } elseif ($value -eq '2') {
+        } elseif ($value -in '1','2') {
             $needBody = $true
-            Write-Host '输入有效 75 字节 HEX 或二进制文件完整路径，回车发送。空行取消。'
+            $size = if ($value -eq '1') { 77 } else { 75 }
+            $hint = if ($size -eq 77) { '完整假负载指令，含网口头，会修改场景或注入业务' } else { '普通业务，不含网口头' }
+            Write-Host "$hint。输入 $size 字节 HEX 或二进制文件完整路径，回车发送。空行取消。"
         } elseif ($needBody -and $value) {
             try {
                 if ([IO.File]::Exists($value)) {
-                    if ((Get-Item -LiteralPath $value).Length -ne 75) { throw '文件长度错误' }
+                    if ((Get-Item -LiteralPath $value).Length -ne $size) { throw "文件必须为 $size 字节" }
                     $body = [IO.File]::ReadAllBytes($value)
                 } else {
-                    if (($value -replace '[ -]','') -notmatch '^[0-9a-f]{150}$') { throw 'HEX 或路径错误' }
-                    $body = HexBytes $value
+                    $hex = $value -replace '[\s-]', ''
+                    if ($hex.Length -ne 2*$size -or $hex -notmatch '^[0-9a-f]+$') { throw "请输入 $size 字节 HEX 或检查路径" }
+                    $body = HexBytes $hex
                 }
-                if ($body.Length -ne 75) { throw '长度错误' }
-                $tx = [byte[]]::new(77)
-                Put16 $tx 0 (0x4000 -bor $realSeq)
-                [Array]::Copy($body,0,$tx,2,75)
-                [void]$u.Send($tx,77,$loop,50001)
-                $realSeq = ($realSeq+1) -band 2047
-                Show "TX 实物普通业务 HEX $([BitConverter]::ToString($tx))"
+                if ($body.Length -ne $size) { throw '长度错误' }
+                if ($size -eq 77) {
+                    $dummySeq = Send-Dummy $body $dummySeq
+                } else {
+                    $tx = [byte[]]::new(77)
+                    Put16 $tx 0 (0x4000 -bor $realSeq)
+                    [Array]::Copy($body,0,$tx,2,75)
+                    [void]$u.Send($tx,77,$loop,50001)
+                    $realSeq = ($realSeq+1) -band 2047
+                    Show "TX 实物普通业务 HEX $([BitConverter]::ToString($tx))"
+                }
                 $needBody = $false
                 Menu
             } catch { Write-Warning "$_ 请重输或回车取消。" }
