@@ -1,6 +1,53 @@
 ﻿$ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
+function Clear-OrphanRelay {
+    $root = Split-Path -Parent $PSScriptRoot
+    $pattern = '^' + [regex]::Escape($root) + '\\[0-9a-f]{32}\\udp_test\.exe$'
+    foreach ($proc in [Diagnostics.Process]::GetProcessesByName('udp_test')) {
+        try {
+            if ($proc.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { continue }
+            # Pin the process object through inspection and termination to avoid PID reuse.
+            $null = $proc.Handle
+            $path = $proc.MainModule.FileName
+            if ($path -notmatch $pattern -or (Split-Path -Parent $path) -eq $PSScriptRoot) { continue }
+            $info = Get-CimInstance Win32_Process -Filter "ProcessId=$($proc.Id)"
+            if (!$info.ParentProcessId -or $info.ExecutablePath -ne $path -or
+                $info.CommandLine -notmatch '--real-local=127\.0\.0\.1:50001\s' -or
+                $info.CommandLine -notmatch '--virtual-local=(127\.0\.0\.1|0\.0\.0\.0):50002\s') { continue }
+            $owner = Invoke-CimMethod -InputObject $info -MethodName GetOwnerSid
+            if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { continue }
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try {
+                $old = $sha.ComputeHash([IO.File]::ReadAllBytes($path))
+                $current = $sha.ComputeHash([IO.File]::ReadAllBytes("$PSScriptRoot\udp_test.exe"))
+                if ([BitConverter]::ToString($old) -ne [BitConverter]::ToString($current)) { continue }
+            } finally { $sha.Dispose() }
+            if (Get-CimInstance Win32_Process -Filter "ProcessId=$($info.ParentProcessId)") {
+                Write-Host "保留 PID $($proc.Id)，父进程仍在。"
+                continue
+            }
+            if (!$proc.HasExited) {
+                $proc.Kill()
+                if (!$proc.WaitForExit(3000)) { throw '等待退出超时' }
+                Write-Host "已清理旧中间层 PID $($proc.Id)，日志保留。"
+            }
+        } catch {
+            Write-Warning "无法确认或清理 PID $($proc.Id)：$_"
+        } finally { $proc.Dispose() }
+    }
+}
+
+function Assert-FreePorts {
+    foreach ($ep in [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveUdpListeners()) {
+        if ($ep.Port -in 50000,50001,50002) {
+            $owners = @(Get-NetUDPEndpoint -LocalPort $ep.Port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
+            throw "UDP $($ep.Port) 已占用 (PID $($owners -join ', '))。请检查是否有其他测试窗口。"
+        }
+    }
+}
 try {
+    Clear-OrphanRelay
+    Assert-FreePorts
     $loop = '127.0.0.1'
     $peer = Read-Host '同机直接回车。仅分机时填写 OMNeT++ 的 IPv4'
     if (!$peer) { $peer = $loop }
@@ -20,9 +67,7 @@ try {
     $dir = New-Item -ItemType Directory -Force -Path ("runs\"+(Get-Date -Format yyyyMMdd-HHmmss-fff))
     $u = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,0))
     $probePort = $u.Client.LocalEndPoint.Port
-    foreach ($ep in [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveUdpListeners()) {
-        if ($ep.Port -in 50000,50001,50002) { throw "UDP $($ep.Port) 已占用。检查旧 udp_test.exe 或其他监听进程。" }
-    }
+    Assert-FreePorts
     $m = Start-Process .\udp_test.exe -WindowStyle Hidden -PassThru -ArgumentList "--real-local=${loop}:50001 --real-peer=${loop}:$probePort --virtual-local=${bind}:50002 --virtual-peer=${peer}:51002" -RedirectStandardOutput "$dir\middle.log" -RedirectStandardError "$dir\error.log"
     Start-Sleep -Milliseconds 500
     Write-Host "日志 $dir"
