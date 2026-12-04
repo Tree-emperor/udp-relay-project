@@ -49,112 +49,140 @@ try {
     Clear-OrphanRelay
     Assert-FreePorts
     $loop = '127.0.0.1'
-    $peer = Read-Host '同机直接回车。仅分机时填写 OMNeT++ 的 IPv4'
+    Write-Host '同机直接回车。仅分机时填写 OMNeT++ 的 IPv4'
+    $peer = [Console]::ReadLine()
     if (!$peer) { $peer = $loop }
     $addr = [Net.IPAddress]::Parse($peer)
     if ($addr.AddressFamily -ne 'InterNetwork' -or $addr.ToString() -ne $peer) { throw 'IPv4 格式错误' }
     $bind = if ($peer -eq $loop) { $loop } else { '0.0.0.0' }
-    $value = (Read-Host '回车发送三条内置假负载指令。仅普通业务模式输入 75 字节 HEX 或文件路径').Trim().Trim('"')
-    if (!$value) { $body = $null } elseif ([IO.File]::Exists($value)) {
-        if ((Get-Item -LiteralPath $value).Length -ne 75) { throw '文件必须恰好 75 字节。' }
-        $body = [IO.File]::ReadAllBytes($value)
-    } else {
-        $hex = $value -replace '[ -]', ''
-        if ($hex -notmatch '^[0-9a-f]{150}$') { throw '请输入 150 个十六进制字符，可用空格或连字符分隔，或检查文件路径。' }
-        $body = [byte[]](0..74 | ForEach-Object { [Convert]::ToByte($hex.Substring(2*$_,2),16) })
-    }
-    if ($value -and $body.Length -ne 75) { throw '项目报文长度错误。' }
     $dir = New-Item -ItemType Directory -Force -Path ("runs\"+(Get-Date -Format yyyyMMdd-HHmmss-fff))
     $u = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,0))
     $probePort = $u.Client.LocalEndPoint.Port
     Assert-FreePorts
-    $route = if ($value) { "--real-peer=${loop}:$probePort" } else { "--dummy-peer=${loop}:$probePort --real-peer=${loop}:$probePort" }
+    $route = "--dummy-peer=${loop}:$probePort --real-peer=${loop}:$probePort"
     $m = Start-Process .\udp_test.exe -WindowStyle Hidden -PassThru -ArgumentList "--real-local=${loop}:50001 $route --virtual-local=${bind}:50002 --virtual-peer=${peer}:51002" -RedirectStandardOutput "$dir\middle.log" -RedirectStandardError "$dir\error.log"
     Start-Sleep -Milliseconds 500
     Write-Host "日志 $dir"
     if ($m.HasExited) { throw '启动失败，请关闭重复的测试窗口，检查 UDP 50000、50001、50002 和 error.log。' }
-    [void](Read-Host "确认 OMNeT++ 监听 ${peer}:51002 后按回车开始发送")
-    if (!$value) {
-        function Trace-Load($msg) {
-            $msg | Tee-Object "$dir\probe.log" -Append | Out-Host
-        }
-        function U16($b,$i) { return ([int]$b[$i]*256 + $b[$i+1]) }
-        $samples = @(
-            '08 00 02 00 15 12 07 10 08 10 09 10 0A 10 0B 10 0C 10 0D 20 0E 20 0F 20 10 20 11 20 12 20 13 30 14 30 15 30 16 30 17 30 18 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00'
-            '10 01 02 00 01 00 00 12 07 B4 B0 08 B4 B0 09 B4 B0 0A B4 B0 0B B4 B0 0C B4 B0 0D B4 B0 0E B4 B0 0F B4 B0 10 B4 B0 11 B4 B0 12 B4 B0 13 B4 B0 14 B4 B0 15 B4 B0 16 B4 B0 17 B4 B0 18 B4 B0 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00'
-            '18 02 02 00 19 09 0A 3C 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 42 00 00 00 00 00 00 00 00 00 00'
-        )
-        Trace-Load '假负载模式。按原样发送分簇、链路参数、9 → 10 业务。分簇表全为成员。'
-        foreach ($line in $samples) {
-            $tx = [byte[]]($line.Split(' ') | ForEach-Object { [Convert]::ToByte($_,16) })
-            $req = $tx[0] -shr 3
-            $id = U16 $tx 3
-            $ack = $false
-            $results = @{}
-            [void]$u.Send($tx,77,$loop,50000)
-            Trace-Load "TX request=$req id=$id $line"
-            $clock = [Diagnostics.Stopwatch]::StartNew()
-            while ($true) {
-                if ($m.HasExited) { throw '中间层已退出，请查 error.log。' }
-                if ($clock.Elapsed.TotalSeconds -gt 180) {
-                    if ($ack) { throw '业务已受理，未收到匹配的 RESULT，交付未验证。' }
-                    throw "未收到匹配 ACK id=$id，停止后续指令。"
-                }
-                if (!$u.Client.Poll(200000,'SelectRead')) { continue }
-                $from = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
-                $b = $u.Receive([ref]$from)
-                Trace-Load "RX $([BitConverter]::ToString($b))"
-                if ($from.Port -ne 50000 -or $b.Length -ne 77 -or $b[2] -ne 2) { continue }
-                $kind = $b[0] -band 248
-                if ($kind -eq 160 -and (U16 $b 3) -eq $id -and $b[5] -eq $req -and !$ack) {
-                    $records = U16 $b 7
-                    Trace-Load "INTERFACE OK 双向已通。ACK id=$id status=$($b[6]) records=$records"
-                    if ($b[6] -ne 0) { throw "对方未成功执行指令 $id，停止后续指令。" }
-                    if ($req -ne 3) {
-                        if ($records -ne 18) { throw '配置生效记录数应为 18。' }
-                        break
-                    }
-                    if ($records -ne 0 -or $b[9] -ne 9) { throw '注入 ACK 的记录数或源 ID 不符。' }
-                    $flow = U16 $b 10
-                    $ack = $true
-                    Trace-Load "ACK 3/3 PASS。业务序号 $flow，等待交付结果。"
-                } elseif ($kind -eq 168 -and $req -eq 3 -and $b[3] -eq 9) {
-                    $results[(U16 $b 6)] = $b
-                }
-                if ($ack -and $results.ContainsKey($flow)) {
-                    $r = $results[$flow]
-                    if ($r[4] -ne 10 -or $r[5] -ne 10 -or $r[8] -ne 60) { throw 'RESULT 接收节点、目的或长度不符。' }
-                    for ($i=0; $i -lt 60; $i++) {
-                        if ($r[9+$i] -ne $tx[8+$i]) { throw "业务内容不一致，偏移 $i。" }
-                    }
-                    Trace-Load "DELIVERY PASS 9 -> 10 flow=$flow length=60 bytes=PASS"
-                    exit 0
-                }
+    function Show($msg) {
+        $line = "$(Get-Date -Format HH:mm:ss.fff) $msg"
+        [IO.File]::AppendAllText("$dir\probe.log",$line+[Environment]::NewLine)
+        Write-Host $line
+    }
+    function U16($b,$i) { return ([int]$b[$i]*256 + $b[$i+1]) }
+    function Put16($b,$i,$number) {
+        $b[$i] = $number -shr 8
+        $b[$i+1] = $number -band 255
+    }
+    function HexBytes($hex) {
+        $hex = $hex -replace '[ -]', ''
+        return ,([byte[]](0..($hex.Length/2-1) | ForEach-Object { [Convert]::ToByte($hex.Substring(2*$_,2),16) }))
+    }
+    function Menu {
+        Write-Host '输入后按回车：1 假负载三条指令（会改场景） | 2 实物普通业务 | Q 退出'
+    }
+    function Receive-Frame($b,$port) {
+        $hex = [BitConverter]::ToString($b)
+        [IO.File]::AppendAllText("$dir\probe.log","RX HEX $hex"+[Environment]::NewLine)
+        if ($b.Length -ne 77) { Show "包长异常 $($b.Length)"; return }
+        $h = U16 $b 0
+        $kind = ($h -shr 11) -band 7
+        $seq = $h -band 2047
+        if (($h -shr 14) -ne 2) { Show "非虚拟来源 header=$h"; return }
+        $prefix = "RX 虚拟侧 出口序号=$seq"
+        if ($kind -in 4,5 -and $port -eq 50000 -and $b[2] -eq 2) {
+            if ($kind -eq 4) {
+                $id = U16 $b 3
+                $req = [int]$b[5]
+                $status = [int]$b[6]
+                $count = U16 $b 7
+                $name = @{1='分簇';2='SNR/时延';3='业务注入'}[$req]
+                $state = @{0='成功';1='失败';3='配置不完整'}[$status]
+                $match = if ($sent.ContainsKey("$req/$id")) { '匹配已发指令' } else { '未匹配' }
+                $extra = ''
+                if ($req -eq 3 -and !$status) { $extra = "源=$($b[9]) 业务序号=$(U16 $b 10)" }
+                Show "$prefix ACK $match 类型=$req $name 编号=$id 状态=$status $state 记录=$count $extra"
+            } else {
+                $n = [int]$b[8]
+                Show "$prefix RESULT 源=$($b[3]) 接收=$($b[4]) 目的=$($b[5]) 业务序号=$(U16 $b 6) 长度=$n"
+                if ($n -gt 68) { Show '长度越界'; return }
+                Show "净业务 HEX $([BitConverter]::ToString($b,9,$n))"
             }
-        }
+        } elseif ($port -eq 50001 -and $kind -le 2) {
+            $label = @('普通业务','建网控制','运维')[$kind]
+            $file = "rx-$([guid]::NewGuid().ToString('N')).bin"
+            [IO.File]::WriteAllBytes("$dir\$file",[byte[]]$b[2..76])
+            Show "$prefix 类型=$kind $label 项目报文=75字节 CRC未校验 文件=$file"
+            Show "项目 HEX $([BitConverter]::ToString($b,2))"
+        } else { Show "$prefix 通道或字段异常 类型=$kind 端口=$port" }
     }
+    $samples = @(
+'08 00 02 00 15 12 07 10 08 10 09 10 0A 10 0B 10 0C 10 0D 20 0E 20 0F 20 10 20 11 20 12 20 13 30 14 30 15 30 16 30 17 30 18 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00'
+'10 01 02 00 01 00 00 12 07 B4 B0 08 B4 B0 09 B4 B0 0A B4 B0 0B B4 B0 0C B4 B0 0D B4 B0 0E B4 B0 0F B4 B0 10 B4 B0 11 B4 B0 12 B4 B0 13 B4 B0 14 B4 B0 15 B4 B0 16 B4 B0 17 B4 B0 18 B4 B0 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00'
+'18 02 02 00 19 09 0A 3C 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 42 00 00 00 00 00 00 00 00 00 00'
+    )
+    # Console.ReadLine on a worker thread keeps UDP processing active during user input.
+    Add-Type 'public static class MenuInput { public static System.Threading.Tasks.Task<string> Next() { return System.Threading.Tasks.Task.Factory.StartNew<string>(() => System.Console.ReadLine()); } }'
+    $sent = @{}
+    $round = $dummySeq = $realSeq = 0
+    $needBody = $false
+    Show "持续监听。确认对方已监听 ${peer}:51002 再发送。ACK/RESULT 只展示，不等待。"
+    Menu
+    $read = [MenuInput]::Next()
+    while ($true) {
+        if ($m.HasExited) { throw '中间层退出，请查 error.log。10054 时检查对方监听端口。' }
+        if ($u.Client.Poll(30000,'SelectRead')) {
+            $from = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+            $b = $u.Receive([ref]$from)
+            Receive-Frame $b $from.Port
+        }
+        if (!$read.IsCompleted) { continue }
+        $text = $read.GetAwaiter().GetResult()
+        if ($null -eq $text -or $text.Trim() -eq 'q') { break }
+        $value = $text.Trim().Trim('"')
+        if ($value -eq '1') {
+            $needBody = $false
+            if ($round -gt 65510) { Show '指令号用尽，请双方重置会话。'; break }
+            foreach ($sample in $samples) {
+                $tx = HexBytes $sample
+                $req = [int]$tx[0] -shr 3
+                $id = (U16 $tx 3) + $round
+                Put16 $tx 3 $id
+                Put16 $tx 0 (($req -shl 11) -bor $dummySeq)
+                [void]$u.Send($tx,77,$loop,50000)
+                $sent["$req/$id"] = $true
+                $dummySeq = ($dummySeq+1) -band 2047
+                Show "TX 假负载 类型=$req 编号=$id HEX $([BitConverter]::ToString($tx))"
+            }
+            $round++
+            Menu
+        } elseif ($value -eq '2') {
+            $needBody = $true
+            Write-Host '输入有效 75 字节 HEX 或二进制文件完整路径，回车发送。空行取消。'
+        } elseif ($needBody -and $value) {
+            try {
+                if ([IO.File]::Exists($value)) {
+                    if ((Get-Item -LiteralPath $value).Length -ne 75) { throw '文件长度错误' }
+                    $body = [IO.File]::ReadAllBytes($value)
+                } else {
+                    if (($value -replace '[ -]','') -notmatch '^[0-9a-f]{150}$') { throw 'HEX 或路径错误' }
+                    $body = HexBytes $value
+                }
+                if ($body.Length -ne 75) { throw '长度错误' }
+                $tx = [byte[]]::new(77)
+                Put16 $tx 0 (0x4000 -bor $realSeq)
+                [Array]::Copy($body,0,$tx,2,75)
+                [void]$u.Send($tx,77,$loop,50001)
+                $realSeq = ($realSeq+1) -band 2047
+                Show "TX 实物普通业务 HEX $([BitConverter]::ToString($tx))"
+                $needBody = $false
+                Menu
+            } catch { Write-Warning "$_ 请重输或回车取消。" }
+        } else { $needBody = $false; Menu }
+        $read = [MenuInput]::Next()
+    }
+    exit 0
 
-    $tx = [byte[]]::new(77)
-    $tx[0] = 0x40
-    [Array]::Copy($body,0,$tx,2,75)
-    [void]$u.Send($tx,77,$loop,50001)
-    "TX 01/000 $([BitConverter]::ToString($tx)) 等待虚拟侧普通业务 180 秒。" | Tee-Object "$dir\probe.log"
-    $end = (Get-Date).AddSeconds(180)
-    while ((Get-Date) -lt $end) {
-        if ($m.HasExited) { throw '中间层已退出，请查 error.log，确认对方正在监听。' }
-        if (!$u.Client.Poll(200000,'SelectRead')) { continue }
-        $from = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
-        $b = $u.Receive([ref]$from)
-        [BitConverter]::ToString($b) | Tee-Object "$dir\probe.log" -Append
-        if ($from.Port -eq 50001 -and $b.Length -eq 77 -and ($b[0] -band 248) -eq 128) {
-            [IO.File]::WriteAllBytes((Join-Path $dir 'rx75.bin'),[byte[]]$b[2..76])
-            'RX 10/000 收到普通业务帧。仅检查长度和网口头，请双方核对内容与 CRC。'  | Tee-Object "$dir\probe.log" -Append
-            Start-Sleep -Milliseconds 200
-            exit 0
-        }
-        Write-Host '收到其他包，请核对网口头。'
-    }
-    throw '超时未收到虚拟侧普通业务。检查两端日志后重试。'
 } catch { Write-Host $_ -ForegroundColor Red; if ($dir) { "$_" | Out-File "$dir\probe.log" -Append }; exit 1 }
 finally {
     if ($m -and !$m.HasExited) { $m.Kill(); $m.WaitForExit() }

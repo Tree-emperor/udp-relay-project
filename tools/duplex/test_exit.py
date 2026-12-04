@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(2,2) as peer:
         p = sp.Popen(str(Path(tmp)/'Start.exe'),stdin=sp.PIPE,stdout=sp.DEVNULL,
                      stderr=sp.DEVNULL, creationflags=sp.CREATE_NEW_CONSOLE,startupinfo=si)
         try:
-            p.stdin.write(b'\n'+b'ab'*75+b'\n\n')
+            p.stdin.write(b'\n2\n'+b'ab'*75+b'\n\n')
             p.stdin.flush()
             data,addr = peer.recvfrom(100)
             children = psutil.Process(p.pid).children(recursive=True)
@@ -62,3 +62,4 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(2,2) as peer:
                 p.kill()
                 p.wait()
             p.stdin.close()
+

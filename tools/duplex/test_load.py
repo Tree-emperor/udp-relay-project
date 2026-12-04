@@ -1,32 +1,35 @@
-import socket, subprocess, tempfile, zipfile, sys
+import socket, subprocess, tempfile, zipfile, sys, time
 from pathlib import Path
 kit = Path(__file__).resolve().parents[2]/'crosslink/OMNeT-Duplex.zip'
 samples = [bytes.fromhex(x) for x in Path(sys.argv[1]).read_text('utf-8-sig').splitlines() if x.strip()]
-assert len(samples)==3
 with tempfile.TemporaryDirectory() as d, socket.socket(2,2) as u:
     zipfile.ZipFile(kit).extractall(d)
     u.bind(('127.0.0.1',51002))
     u.settimeout(6)
-    for mode in ('normal','early','bad','reject'):
-        with subprocess.Popen([str(Path(d)/'Start.exe')],stdin=subprocess.PIPE,stdout=subprocess.PIPE) as p:
-            try:
-                p.stdin.write(b'\n'*4)
-                p.stdin.close()
-                for i,expected in enumerate(samples):
-                    b,addr=u.recvfrom(100)
-                    assert b==expected
-                    ack=bytes([160,i,2,0,b[4],i+1,int(mode=='reject'),0,18 if i<2 else 0,9,1,2])
-                    replies=[ack]
-                    if i==2:
-                        result=bytes([168,3,2,9,10,10,1,2,60])+b[8:67]+bytes([int(mode=='bad')])
-                        replies=[ack,result] if mode!='early' else [result[:1]+b'\x02'+result[2:],ack[:1]+b'\x03'+ack[2:]]
-                    for r in replies:
-                        u.sendto(r.ljust(77,b'\0'),addr)
-                    if mode=='reject': break
-                success=mode in ('normal','early')
-                assert (p.wait(6)==0)==success
-                log=p.stdout.read()
-                assert b'INTERFACE OK' in log and (b'DELIVERY PASS' in log)==success
-                print(mode,'PASS')
-            finally:
-                if p.poll() is None: p.kill()
+    with open(Path(d)/'out','wb') as log, subprocess.Popen([str(Path(d)/'Start.exe')],stdin=subprocess.PIPE,stdout=log) as p:
+        def send(text):
+            p.stdin.write((text+'\n').encode()); p.stdin.flush()
+        try:
+            send('\n1')
+            for sample in samples:
+                b,addr=u.recvfrom(100)
+                assert b==sample
+            send('2')
+            for frame in [bytes([160,0,2,0,21,1,0,0,18]),bytes([168,1,2,9,10,10,1,2,60]),bytes([128,2])]:
+                u.sendto(frame.ljust(77,b'\0'),addr)
+            time.sleep(.6)
+            out=(Path(d)/'out').read_bytes()
+            assert b'ACK ' in out and b'RESULT ' in out and b'.bin' in out
+            send('ff'*75)
+            assert u.recv(100)==b'\x40\x03'+b'\xff'*75
+            send('1')
+            for i,sample in enumerate(samples):
+                b=u.recv(100)
+                assert b[1]==4+i and b[4]==sample[4]+1
+            send('q'); p.stdin.close()
+            assert p.wait(5)==0
+            print('switch + unsolicited RX + no ACK + continuity PASS')
+        finally:
+            if p.poll() is None:
+                p.kill()
+                print((Path(d)/'out').read_bytes()[-400:])

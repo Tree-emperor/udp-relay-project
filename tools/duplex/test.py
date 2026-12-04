@@ -11,12 +11,15 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(2,2) as udp:
     path.write_bytes(body)
     for value in (body.hex(' '),str(path)):
         p = subprocess.Popen(str(Path(tmp)/'Start.exe'),stdin=subprocess.PIPE,stdout=subprocess.PIPE)
-        p.stdin.write(('\n'+value+'\n\n\n').encode())
-        p.stdin.close()
+        p.stdin.write(('\n2\n'+value+'\n\n\n').encode())
+        p.stdin.flush()
         packet,addr = udp.recvfrom(100)
         assert packet == b'\x40\0'+body
         udp.sendto(b'\x80\0'+body[::-1],addr)
-        assert p.wait(10)==0 and b'RX 10/000' in p.stdout.read()
+        __import__('time').sleep(.4)
+        p.stdin.close()
+        assert p.wait(10)==0 and b'.bin' in p.stdout.read()
         root = Path(os.environ['LOCALAPPDATA'])/'OMNeT-Duplex'
-        assert max(root.rglob('rx75.bin'),key=lambda f:f.stat().st_mtime).read_bytes()==body[::-1]
+        assert max(root.rglob('rx-*.bin'),key=lambda f:f.stat().st_mtime).read_bytes()==body[::-1]
         print('PASS')
+
