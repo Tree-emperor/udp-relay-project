@@ -4,21 +4,227 @@
 //   虚拟口    127.0.0.1:50002  <-> OMNeT++ 接入  127.0.0.1:51002
 // 地址与端口可用命令行参数覆盖，见 printUsage。
 #include "udp_common.h"
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
 
 using namespace midproto;
 
 namespace {
+
+// ---------------------------------------------------------------------------
+// 中间层自身统计（不涉及协议变更）。
+//
+// 原则：
+//   1. 转发路径只做整数自增和定长事件写入，不新增系统调用、不加锁、不起线程。
+//   2. 输出走非阻塞 UDP 定时快照；发送失败只计数，不阻塞、不重试、不影响转发。
+//   3. 计数器是准确值；事件环是尽力而为的排障流水，环满时覆盖最旧一条并计数。
+//   4. 统计只读网口头和已在校验的字段（长度、来源/类型、CRC、B0、源 ID、序号），
+//      不解析 75 B 内容区的业务字段，75 B 仍原样转交。
+// 事件数组各元素顺序（见 README「中间层自身统计」）：
+//   [atMs, input, exit, source, type, seq, status, detail, gapFrom, gapTo, elapsedUs]
+// ---------------------------------------------------------------------------
+static const unsigned short STATS_PEER_PORT = 51003;      // 统计接收端（示例端口）
+static const std::size_t STATS_EVENT_CAPACITY = 256;      // 事件环容量
+static const std::size_t STATS_EVENTS_PER_DATAGRAM = 16;  // 单个数据报最多带的事件数
+static const std::size_t STATS_DATAGRAMS_PER_TICK = 4;    // 每个快照周期最多发的事件数据报
+static const std::size_t STATS_BUFFER_SIZE = 1400;        // 单个数据报上限，避免分片
+static const std::size_t STATS_EVENT_RESERVE = 80;        // 单条事件的预留字节数
+
+enum EventStatus {
+    EV_OK = 0,        // 已转发
+    EV_LENGTH,        // 包长不是 77 B
+    EV_COMBO,         // 来源/类型为预留组合
+    EV_CRC,           // CRC 校验失败
+    EV_DUPLICATE,     // 序号窗口判为旧包或重复包
+    EV_EXIT,          // 出口选择失败，detail 为 ExitReject
+    EV_RESYNC,        // d=1024 重同步
+    EV_GAP,           // 缺号等待超时后跳包
+    EV_RECV_ERROR,    // recvfrom 可恢复错误，detail 为套接字错误码
+    EV_SEND_ERROR     // sendto 可恢复错误，detail 为套接字错误码
+};
+
+enum ExitReject {
+    REJECT_NONE = 0,
+    REJECT_DUMMY_SOURCE_ON_NODE_PORT,  // 侧口收到来源 00
+    REJECT_UNKNOWN_EXECUTOR,           // 假负载口 B0 不是 01/02
+    REJECT_SOURCE_SIDE_MISMATCH,       // 业务注入源 ID 归属与 B0 不一致
+    REJECT_UNEXPECTED_TYPE             // 侧口类型不在 000/001/010/100/101
+};
+
+// 计时：Windows 用 QueryPerformanceCounter，其他平台用 steady_clock，
+// 与既有 local elapsed 口径一致；转发路径不额外读时钟。
+#ifdef _WIN32
+typedef LARGE_INTEGER TickPoint;
+inline TickPoint readTick() {
+    LARGE_INTEGER value;
+    QueryPerformanceCounter(&value);
+    return value;
+}
+#else
+typedef std::chrono::steady_clock::time_point TickPoint;
+inline TickPoint readTick() { return std::chrono::steady_clock::now(); }
+#endif
+
+struct Clock {
+    TickPoint start;
+#ifdef _WIN32
+    long long frequency;
+    Clock() : start(readTick()), frequency(0) {
+        LARGE_INTEGER value;
+        if (QueryPerformanceFrequency(&value) && value.QuadPart > 0)
+            frequency = value.QuadPart;
+    }
+#else
+    Clock() : start(readTick()) {}
+#endif
+
+    double msSinceStart(const TickPoint& point) const {
+#ifdef _WIN32
+        if (frequency <= 0) return 0.0;
+        return static_cast<double>(point.QuadPart - start.QuadPart) * 1000.0 /
+               static_cast<double>(frequency);
+#else
+        return std::chrono::duration<double, std::milli>(point - start).count();
+#endif
+    }
+};
+
+struct Latency {
+    unsigned long count;
+    double sumUs;
+    double minUs;
+    double maxUs;
+
+    Latency() : count(0), sumUs(0.0), minUs(0.0), maxUs(0.0) {}
+
+    void add(double us) {
+        if (count == 0 || us < minUs) minUs = us;
+        if (count == 0 || us > maxUs) maxUs = us;
+        ++count;
+        sumUs += us;
+    }
+
+    double meanUs() const { return count ? sumUs / static_cast<double>(count) : 0.0; }
+};
+
+struct StatsEvent {
+    unsigned long atMs;
+    unsigned char input;
+    signed char exitIndex;   // 出口通道，-1 表示未转交
+    unsigned char source;
+    unsigned char type;
+    unsigned short sequence;
+    unsigned char status;
+    unsigned int detail;
+    unsigned short gapFrom;
+    unsigned short gapTo;
+    unsigned int elapsedUs;
+};
+
+struct Stats {
+    unsigned long snapshots;
+    unsigned long sendErrors;
+    unsigned long encodeErrors;
+    unsigned long eventsSent;
+    unsigned long eventsDropped;
+    double lastSnapshotMs;
+    std::size_t writeIndex;
+    std::size_t readIndex;
+    std::size_t pending;
+    StatsEvent events[STATS_EVENT_CAPACITY];
+
+    Stats()
+        : snapshots(0), sendErrors(0), encodeErrors(0), eventsSent(0),
+          eventsDropped(0), lastSnapshotMs(0.0), writeIndex(0), readIndex(0),
+          pending(0) {}
+
+    void record(const StatsEvent& event) {
+        events[writeIndex] = event;
+        writeIndex = (writeIndex + 1) % STATS_EVENT_CAPACITY;
+        if (pending == STATS_EVENT_CAPACITY) {
+            readIndex = (readIndex + 1) % STATS_EVENT_CAPACITY;
+            ++eventsDropped;
+        } else {
+            ++pending;
+        }
+    }
+};
+
+struct StatsSink {
+    SocketHandle sock;
+    sockaddr_in peer;
+    bool enabled;
+
+    StatsSink() : sock(INVALID_UDP_SOCKET), enabled(false) {
+        std::memset(&peer, 0, sizeof(peer));
+    }
+};
 
 struct Endpoint {
     std::string ip;
     unsigned short port;
     Endpoint() : ip("127.0.0.1"), port(0) {}
     Endpoint(const char* address, unsigned short p) : ip(address), port(p) {}
+};
+
+int lastSocketError() {
+#ifdef _WIN32
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+// ICMP 反馈类错误：UDP 无连接，对端未启动或中途消失都会让本机协议栈收到
+// 端口/主机不可达，并把它报给套接字。这类错误不代表中间层自身故障，
+// 不能因此退出，否则启动顺序会决定中间层能否存活。
+bool isTransientSocketError(int error) {
+#ifdef _WIN32
+    return error == WSAECONNRESET ||     // 10054 对端端口不可达
+           error == WSAENETRESET ||      // 10052 网络复位
+           error == WSAEHOSTUNREACH ||   // 10065 主机不可达
+           error == WSAENETUNREACH ||    // 10051 网络不可达
+           error == WSAETIMEDOUT ||      // 10060 超时
+           error == WSAEWOULDBLOCK ||    // 10035 暂时无数据
+           error == WSAEINTR;            // 10004 被中断
+#else
+    return error == ECONNREFUSED || error == ENETRESET || error == ENETUNREACH ||
+           error == EHOSTUNREACH || error == ETIMEDOUT || error == EAGAIN ||
+           error == EWOULDBLOCK || error == EINTR;
+#endif
+}
+
+// Windows 的 UDP 套接字默认把 ICMP 端口不可达上报为 WSAECONNRESET。
+// 中间层是对等转发，关掉该上报即可从源头避免"对端没起来就退出"。
+void disableUdpConnReset(SocketHandle sock) {
+#ifdef _WIN32
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+    int behavior = 0;  // 0 = 不再把 ICMP 端口不可达上报给应用
+    DWORD returned = 0;
+    if (WSAIoctl(sock, SIO_UDP_CONNRESET, &behavior, sizeof(behavior), NULL, 0,
+                 &returned, NULL, NULL) == SOCKET_ERROR) {
+        // 关不掉也没关系：recvfrom/sendto 仍按可恢复错误处理。
+        std::fprintf(stderr, "WSAIoctl(SIO_UDP_CONNRESET) failed: WSA error %d\n",
+                     WSAGetLastError());
+    }
+#else
+    (void)sock;
+#endif
+}
+
+enum SendResult {
+    SEND_OK = 0,
+    SEND_TRANSIENT,  // ICMP 反馈类失败：本包丢弃，通道继续工作
+    SEND_FATAL       // 套接字本身不可用：无法继续转发
 };
 
 struct Channel {
@@ -34,10 +240,28 @@ struct Channel {
     unsigned long forwarded;
     unsigned long dropped;
     unsigned long crcErrors;
+    // 自身统计：按入口通道归集，计数与事件分开，计数始终准确。
+    unsigned long formatErrors;
+    unsigned long commands;         // 来源 00 的假负载指令（001/010/011）
+    unsigned long acks;             // 收到的 100 执行回执
+    unsigned long results;          // 收到的 101 业务接收结果
+    unsigned long nodeFrames;       // 收到的 000/001/010 节点报文
+    unsigned long duplicates;       // 序号窗口剔除的旧包/重复包
+    unsigned long resyncs;          // d=1024 重同步次数
+    unsigned long gaps;             // 缺号超时跳包次数
+    unsigned long missing;          // 累计缺失序号个数
+    unsigned long timeoutForwards;  // 缺号超时后才补发的包数
+    unsigned long recvErrors;       // recvfrom 可恢复错误（ICMP 不可达、超时等）
+    unsigned long sendErrors;       // sendto 可恢复错误，本包已丢弃
+    Latency latency;                // 立即转发耗时，recvfrom 前到 sendto 返回后
 
-    Channel() : sock(INVALID_UDP_SOCKET), name(""), txSequence(0),
-                lastSequence(0), hasSequence(false),
-                received(0), forwarded(0), dropped(0), crcErrors(0) {}
+    Channel()
+        : sock(INVALID_UDP_SOCKET), name(""), txSequence(0),
+          lastSequence(0), hasSequence(false),
+          received(0), forwarded(0), dropped(0), crcErrors(0),
+          formatErrors(0), commands(0), acks(0), results(0), nodeFrames(0),
+          duplicates(0), resyncs(0), gaps(0), missing(0),
+          timeoutForwards(0), recvErrors(0), sendErrors(0) {}
 };
 
 struct Options {
@@ -50,6 +274,9 @@ struct Options {
     std::size_t windowSize;
     std::size_t timeoutMs;
     DeploymentTable deploy;
+    Endpoint statsPeer;
+    std::size_t statsIntervalMs;
+    bool ignoreUdpConnReset;   // 默认关掉 ICMP 端口不可达上报
 
     Options()
         : dummyListen("127.0.0.1", DUMMY_LISTEN_PORT),
@@ -58,7 +285,9 @@ struct Options {
           dummyPeer("127.0.0.1", DUMMY_PEER_PORT),
           realPeer("127.0.0.1", REAL_PEER_PORT),
           virtualPeer("127.0.0.1", VIRTUAL_PEER_PORT),
-          windowSize(64), timeoutMs(300) {}
+          windowSize(64), timeoutMs(300),
+          statsPeer("127.0.0.1", STATS_PEER_PORT), statsIntervalMs(1000),
+          ignoreUdpConnReset(true) {}
 };
 
 void printUsage(const char* program) {
@@ -73,6 +302,11 @@ void printUsage(const char* program) {
         "  --window=N                乱序窗口，1~1023 (default 64)\n"
         "  --timeout-ms=N            缺号等待超时     (default 300)\n"
         "  --deploy=real=1-6;virtual=7-24   部署表，核对业务源 ID 归属\n"
+        "  --stats-peer=IP:PORT      自身统计推送对端 (default 127.0.0.1:51003)\n"
+        "  --stats-interval-ms=N     统计快照周期，0 关闭 (default 1000)\n"
+        "  --udp-connreset=ignore|report  是否关闭 ICMP 端口不可达上报\n"
+        "                             (default ignore；report 保留系统默认上报，\n"
+        "                              但可恢复错误仍不会让中间层退出)\n"
         "  --config=PATH             INI 配置文件，覆盖上述端点/窗口/部署表\n"
         "  --version                 打印协议版本后退出\n"
         "Ctrl+C to stop.\n", program);
@@ -130,6 +364,15 @@ bool applyConfigValue(Options* options, const std::string& key,
             std::fprintf(stderr, "Invalid deploy table: %s\n", value.c_str());
             return false;
         }
+    } else if (key == "stats-peer") {
+        if (!splitEndpoint(value, &endpoint)) return false;
+        options->statsPeer = endpoint;
+    } else if (key == "stats-interval-ms") {
+        if (!parseUnsigned(value, &options->statsIntervalMs)) return false;
+    } else if (key == "udp-connreset") {
+        if (value == "ignore") options->ignoreUdpConnReset = true;
+        else if (value == "report") options->ignoreUdpConnReset = false;
+        else return false;
     }
     return true;
 }
@@ -194,6 +437,18 @@ bool parseOptions(int argc, char** argv, Options* options) {
             if (!parseUnsigned(value, &options->timeoutMs)) return false;
         } else if (key == "--deploy") {
             if (!applyConfigValue(options, "deploy", value)) return false;
+        } else if (key == "--stats-peer") {
+            if (!splitEndpoint(value, &endpoint)) return false;
+            options->statsPeer = endpoint;
+        } else if (key == "--stats-interval-ms") {
+            if (!parseUnsigned(value, &options->statsIntervalMs)) return false;
+        } else if (key == "--udp-connreset") {
+            if (value == "ignore") options->ignoreUdpConnReset = true;
+            else if (value == "report") options->ignoreUdpConnReset = false;
+            else {
+                std::fputs("--udp-connreset must be ignore or report\n", stderr);
+                return false;
+            }
         } else {
             std::fprintf(stderr, "Unknown option: %s\n", key.c_str());
             return false;
@@ -214,7 +469,8 @@ bool preparePeer(const Endpoint& endpoint, sockaddr_in* address) {
 }
 
 bool openChannel(Channel* channel, const Endpoint& listen,
-                 const Endpoint& peer, std::size_t windowSize) {
+                 const Endpoint& peer, std::size_t windowSize,
+                 bool ignoreUdpConnReset) {
     channel->local = listen;
     channel->peer = peer;
     channel->window = SequenceWindow(windowSize);
@@ -231,6 +487,7 @@ bool openChannel(Channel* channel, const Endpoint& listen,
         socketError("socket");
         return false;
     }
+    if (ignoreUdpConnReset) disableUdpConnReset(channel->sock);
     int reuse = 1;
     setsockopt(channel->sock, SOL_SOCKET, SO_REUSEADDR,
                reinterpret_cast<const char*>(&reuse), sizeof(reuse));
@@ -247,7 +504,236 @@ bool openChannel(Channel* channel, const Endpoint& listen,
     return true;
 }
 
-bool sendOnChannel(Channel* channel, const unsigned char* payload) {
+// ---------------------------------------------------------------------------
+// 统计辅助：编码、记录与推送。全部在主循环内就地完成，无堆分配、无阻塞。
+// ---------------------------------------------------------------------------
+bool appendText(char* buffer, std::size_t capacity, std::size_t* offset,
+                const char* format, ...) {
+    if (*offset >= capacity) return false;
+    va_list args;
+    va_start(args, format);
+    const int written = std::vsnprintf(buffer + *offset, capacity - *offset, format, args);
+    va_end(args);
+    if (written < 0 || static_cast<std::size_t>(written) >= capacity - *offset)
+        return false;
+    *offset += static_cast<std::size_t>(written);
+    return true;
+}
+
+Header makeHeader(unsigned char source, unsigned char type, unsigned short sequence) {
+    Header header;
+    header.source = source;
+    header.type = type;
+    header.sequence = sequence;
+    return header;
+}
+
+// 事件写入：定长结构体覆盖写环，不分配内存。
+void recordEvent(Stats* stats, const Clock& clock, const TickPoint& tick,
+                 int input, int exitIndex, const Header& header, unsigned char status,
+                 unsigned int detail, unsigned short gapFrom, unsigned short gapTo,
+                 double elapsedUs) {
+    StatsEvent event;
+    event.atMs = static_cast<unsigned long>(clock.msSinceStart(tick));
+    event.input = static_cast<unsigned char>(input);
+    event.exitIndex = static_cast<signed char>(exitIndex);
+    event.source = header.source;
+    event.type = header.type;
+    event.sequence = header.sequence;
+    event.status = status;
+    event.detail = detail;
+    event.gapFrom = gapFrom;
+    event.gapTo = gapTo;
+    event.elapsedUs = elapsedUs > 0.0 ? static_cast<unsigned int>(elapsedUs) : 0u;
+    stats->record(event);
+}
+
+// 按来源与类型归集：只读网口头，不碰 75 B 内容区。
+// 来源 00 的 001/010/011 是假负载指令，不能与节点侧同类型码混计。
+void noteType(Channel* channel, const Header& header) {
+    if (header.source == SOURCE_DUMMY) {
+        ++channel->commands;
+        return;
+    }
+    if (header.type == TYPE_ACK) ++channel->acks;
+    else if (header.type == TYPE_RESULT) ++channel->results;
+    else if (header.type == TYPE_BUSINESS || header.type == TYPE_NETWORK ||
+             header.type == TYPE_OAM) ++channel->nodeFrames;
+}
+
+// 序号窗口结果归集：重复、重同步、缺号区间。
+// received 非空时（accept 路径）事件带上真实来源/类型；超时跳号路径缺的那个包
+// 无从得知，来源/类型留 0。
+void noteWindow(Channel* channel, int input, const WindowResult& result,
+                Stats* stats, const Clock& clock, const TickPoint& tick,
+                const Header* received) {
+    if (result.duplicate) {
+        ++channel->duplicates;
+        const Header header = received ? *received : makeHeader(0, 0, result.gapTo);
+        recordEvent(stats, clock, tick, input, -1, header, EV_DUPLICATE, 0, 0, 0, 0.0);
+    }
+    unsigned int missing = 0;
+    if (result.gapReported)
+        missing = static_cast<unsigned int>(
+            (result.gapTo - result.gapFrom) & SEQUENCE_MASK);
+    if (result.resync) {
+        ++channel->resyncs;
+        const Header header = received ? *received : makeHeader(0, 0, result.gapTo);
+        recordEvent(stats, clock, tick, input, -1, header, EV_RESYNC, missing,
+                    result.gapFrom, result.gapTo, 0.0);
+    }
+    if (result.gapReported) {
+        channel->missing += missing;
+        if (!result.resync) {
+            ++channel->gaps;
+            recordEvent(stats, clock, tick, input, -1, makeHeader(0, 0, result.gapTo),
+                        EV_GAP, missing, result.gapFrom, result.gapTo, 0.0);
+        }
+    }
+}
+
+// 统计推送口：非阻塞 UDP，不绑定固定端口；打不开只告警并关闭统计，
+// 绝不影响转发。
+bool openStatsSink(StatsSink* sink, const Endpoint& peer, bool ignoreUdpConnReset) {
+    if (!preparePeer(peer, &sink->peer)) {
+        std::fprintf(stderr, "stats: invalid peer IP %s; stats disabled\n",
+                     peer.ip.c_str());
+        return false;
+    }
+    sink->sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sink->sock == INVALID_UDP_SOCKET) {
+        socketError("stats socket");
+        return false;
+    }
+    if (ignoreUdpConnReset) disableUdpConnReset(sink->sock);
+#ifdef _WIN32
+    u_long nonBlocking = 1;
+    ioctlsocket(sink->sock, FIONBIO, &nonBlocking);
+#else
+    const int flags = fcntl(sink->sock, F_GETFL, 0);
+    if (flags >= 0) fcntl(sink->sock, F_SETFL, flags | O_NONBLOCK);
+#endif
+    sink->enabled = true;
+    return true;
+}
+
+void sendStatsDatagram(StatsSink* sink, Stats* stats, const char* buffer,
+                       std::size_t length) {
+    const int sent = static_cast<int>(sendto(sink->sock, buffer,
+        static_cast<int>(length), 0,
+        reinterpret_cast<const sockaddr*>(&sink->peer), sizeof(sink->peer)));
+    if (sent != static_cast<int>(length)) ++stats->sendErrors;
+}
+
+// 计数快照：一份 JSON 数据报，三条通道的计数、序号异常与转发时延。
+void sendStatsSnapshot(StatsSink* sink, Stats* stats, const Channel* channels,
+                       const Options& options, const Clock& clock,
+                       unsigned long formatErrors) {
+    char buffer[STATS_BUFFER_SIZE];
+    std::size_t offset = 0;
+    ++stats->snapshots;
+    const unsigned long uptimeMs = static_cast<unsigned long>(
+        clock.msSinceStart(readTick()));
+    bool ok = appendText(buffer, sizeof(buffer), &offset,
+        "{\"kind\":\"snapshot\",\"version\":\"%s\",\"uptime_ms\":%lu,"
+        "\"interval_ms\":%lu,\"window\":%lu,\"timeout_ms\":%lu,\"deploy\":\"%s\","
+        "\"format_errors\":%lu,\"channels\":[",
+        PROTOCOL_VERSION, uptimeMs,
+        static_cast<unsigned long>(options.statsIntervalMs),
+        static_cast<unsigned long>(options.windowSize),
+        static_cast<unsigned long>(options.timeoutMs),
+        options.deploy.description().c_str(), formatErrors);
+    for (int i = 0; ok && i < 3; ++i) {
+        const Channel& channel = channels[i];
+        ok = appendText(buffer, sizeof(buffer), &offset,
+            "%s{\"name\":\"%s\",\"local\":\"%s:%u\",\"peer\":\"%s:%u\","
+            "\"received\":%lu,\"forwarded\":%lu,\"dropped\":%lu,\"format\":%lu,"
+            "\"crc\":%lu,\"command\":%lu,\"ack\":%lu,\"result\":%lu,\"node\":%lu,"
+            "\"duplicate\":%lu,\"resync\":%lu,\"gap\":%lu,\"missing\":%lu,"
+            "\"timeout_forward\":%lu,\"recv_error\":%lu,\"send_error\":%lu,"
+            "\"latency_us\":{\"n\":%lu,\"mean\":%.3f,\"min\":%.3f,\"max\":%.3f}}",
+            i ? "," : "", channel.name,
+            channel.local.ip.c_str(), static_cast<unsigned>(channel.local.port),
+            channel.peer.ip.c_str(), static_cast<unsigned>(channel.peer.port),
+            channel.received, channel.forwarded, channel.dropped,
+            channel.formatErrors, channel.crcErrors, channel.commands,
+            channel.acks, channel.results,
+            channel.nodeFrames, channel.duplicates, channel.resyncs, channel.gaps,
+            channel.missing, channel.timeoutForwards, channel.recvErrors,
+            channel.sendErrors,
+            channel.latency.count, channel.latency.meanUs(),
+            channel.latency.minUs, channel.latency.maxUs);
+    }
+    if (ok) {
+        ok = appendText(buffer, sizeof(buffer), &offset,
+            "],\"stats\":{\"snapshots\":%lu,\"send_errors\":%lu,"
+            "\"encode_errors\":%lu,\"events_sent\":%lu,\"events_dropped\":%lu,"
+            "\"events_pending\":%lu}}",
+            stats->snapshots, stats->sendErrors, stats->encodeErrors,
+            stats->eventsSent, stats->eventsDropped,
+            static_cast<unsigned long>(stats->pending));
+    }
+    if (!ok) {
+        ++stats->encodeErrors;
+        return;
+    }
+    sendStatsDatagram(sink, stats, buffer, offset);
+}
+
+// 事件流水：每个周期最多发 STATS_DATAGRAMS_PER_TICK 个数据报，
+// 剩余留在环里等下一周期；环满则覆盖最旧一条（已计数）。
+void flushStatsEvents(StatsSink* sink, Stats* stats) {
+    for (std::size_t datagram = 0;
+         datagram < STATS_DATAGRAMS_PER_TICK && stats->pending > 0; ++datagram) {
+        char buffer[STATS_BUFFER_SIZE];
+        std::size_t offset = 0;
+        std::size_t sent = 0;
+        bool ok = appendText(buffer, sizeof(buffer), &offset,
+                             "{\"kind\":\"events\",\"e\":[");
+        while (ok && sent < STATS_EVENTS_PER_DATAGRAM && stats->pending > 0) {
+            if (STATS_BUFFER_SIZE - offset < STATS_EVENT_RESERVE) break;
+            const StatsEvent& event = stats->events[stats->readIndex];
+            ok = appendText(buffer, sizeof(buffer), &offset,
+                "%s[%lu,%u,%d,%u,%u,%u,%u,%u,%u,%u,%u]",
+                sent ? "," : "",
+                event.atMs, static_cast<unsigned>(event.input),
+                static_cast<int>(event.exitIndex), static_cast<unsigned>(event.source),
+                static_cast<unsigned>(event.type),
+                static_cast<unsigned>(event.sequence),
+                static_cast<unsigned>(event.status), event.detail,
+                static_cast<unsigned>(event.gapFrom),
+                static_cast<unsigned>(event.gapTo), event.elapsedUs);
+            stats->readIndex = (stats->readIndex + 1) % STATS_EVENT_CAPACITY;
+            --stats->pending;
+            ++sent;
+        }
+        if (!ok || sent == 0) {
+            if (!ok) ++stats->encodeErrors;
+            break;
+        }
+        if (!appendText(buffer, sizeof(buffer), &offset, "]}")) {
+            ++stats->encodeErrors;
+            break;
+        }
+        stats->eventsSent += static_cast<unsigned long>(sent);
+        sendStatsDatagram(sink, stats, buffer, offset);
+    }
+}
+
+// 每个快照周期调用一次：先发计数快照，再发事件流水。
+void pushStats(StatsSink* sink, Stats* stats, const Channel* channels,
+               const Options& options, const Clock& clock,
+               unsigned long formatErrors) {
+    if (!sink->enabled) return;
+    sendStatsSnapshot(sink, stats, channels, options, clock, formatErrors);
+    flushStatsEvents(sink, stats);
+}
+
+// 出口发送。失败时分两类：ICMP 反馈类（对端没起来、主机不可达等）只丢这一包，
+// 通道继续工作；套接字本身不可用才让中间层退出。
+// 发送失败的包仍然消耗一个出口序号，避免同一序号承载两份内容。
+SendResult sendOnChannel(Channel* channel, const unsigned char* payload,
+                         int* errorOut) {
     unsigned char packet[PACKET_SIZE];
     std::memcpy(packet + HEADER_SIZE, payload + HEADER_SIZE, CONTENT_SIZE);
     // 来源与类型都在网口头的高字节，必须整体解码后再按出口重编号。
@@ -255,30 +741,33 @@ bool sendOnChannel(Channel* channel, const unsigned char* payload) {
     writeHeader(packet, incoming.source, incoming.type, channel->txSequence);
     channel->txSequence = static_cast<unsigned short>((channel->txSequence + 1) & SEQUENCE_MASK);
 
+    *errorOut = 0;
     sockaddr_in destination = {};
-    if (!preparePeer(channel->peer, &destination)) return false;
+    if (!preparePeer(channel->peer, &destination)) return SEND_FATAL;
     const int sent = static_cast<int>(sendto(channel->sock,
         reinterpret_cast<const char*>(packet), PACKET_SIZE, 0,
         reinterpret_cast<const sockaddr*>(&destination), sizeof(destination)));
     if (sent < 0) {
-        socketError("sendto");
-        return false;
+        *errorOut = lastSocketError();
+        return isTransientSocketError(*errorOut) ? SEND_TRANSIENT : SEND_FATAL;
     }
-    if (sent != static_cast<int>(PACKET_SIZE)) {
-        std::fputs("Unexpected sent byte count.\n", stderr);
-        return false;
-    }
-    return true;
+    if (sent != static_cast<int>(PACKET_SIZE)) return SEND_FATAL;
+    return SEND_OK;
 }
 
 // 4.1 中间层如何选择出口。返回 -1 表示本包不应转交。
+// 统计需要知道拒收原因与入口通道，因此多带两个出参。
 int chooseExit(int input, const unsigned char* payload, const Header& header,
-               unsigned long* formatErrors, const DeploymentTable* deploy) {
+               unsigned long* formatErrors, Channel* inputChannel,
+               const DeploymentTable* deploy, ExitReject* reject) {
+    *reject = REJECT_NONE;
     if (input == 0) {  // 假负载测试口：来源 00，按内容区 B0 选择出口。
         if (header.source != SOURCE_DUMMY) {
             std::printf("Format error: dummy port got source=%s (seq=%u)\n",
                         sourceName(header.source), (unsigned)header.sequence);
             ++*formatErrors;
+            ++inputChannel->formatErrors;
+            *reject = REJECT_DUMMY_SOURCE_ON_NODE_PORT;
             return -1;
         }
         const unsigned char side = content(payload)[0];
@@ -286,6 +775,8 @@ int chooseExit(int input, const unsigned char* payload, const Header& header,
             std::printf("Format error: unknown executor B0=0x%02X (seq=%u)\n",
                         (unsigned)side, (unsigned)header.sequence);
             ++*formatErrors;
+            ++inputChannel->formatErrors;
+            *reject = REJECT_UNKNOWN_EXECUTOR;
             return -1;
         }
         // 4.1：源侧核对业务源 ID 的归属。部署表格式未在文档中定义，
@@ -298,6 +789,8 @@ int chooseExit(int input, const unsigned char* payload, const Header& header,
                             (unsigned)sourceId, sideName(deploy->sideOf(sourceId)),
                             (unsigned)side, (unsigned)header.sequence);
                 ++*formatErrors;
+                ++inputChannel->formatErrors;
+                *reject = REJECT_SOURCE_SIDE_MISMATCH;
                 return -1;
             }
         }
@@ -310,6 +803,8 @@ int chooseExit(int input, const unsigned char* payload, const Header& header,
         std::printf("Format error: node port got dummy source (seq=%u)\n",
                     (unsigned)header.sequence);
         ++*formatErrors;
+        ++inputChannel->formatErrors;
+        *reject = REJECT_DUMMY_SOURCE_ON_NODE_PORT;
         return -1;
     }
     if (header.type == TYPE_ACK || header.type == TYPE_RESULT)
@@ -325,6 +820,8 @@ int chooseExit(int input, const unsigned char* payload, const Header& header,
                 (unsigned)header.type, sourceName(header.source),
                 (unsigned)header.sequence);
     ++*formatErrors;
+    ++inputChannel->formatErrors;
+    *reject = REJECT_UNEXPECTED_TYPE;
     return -1;
 }
 
@@ -357,16 +854,34 @@ int main(int argc, char** argv) {
     channels[2].name = "virtual";
     bool opened[3] = {false, false, false};
     unsigned long formatErrors = 0;
+    Clock clock;
+    Stats stats;
+    StatsSink statsSink;
     int result = 1;
     do {
+        // 对端地址非法属于配置错误，启动时就报出来，不留到转发时才发现。
+        {
+            sockaddr_in probe = {};
+            const Endpoint* peers[3] = {&options.dummyPeer, &options.realPeer,
+                                        &options.virtualPeer};
+            const char* names[3] = {"dummy", "real", "virtual"};
+            bool peerInvalid = false;
+            for (int i = 0; i < 3 && !peerInvalid; ++i) {
+                if (preparePeer(*peers[i], &probe)) continue;
+                std::fprintf(stderr, "%s: invalid peer IP %s\n", names[i],
+                             peers[i]->ip.c_str());
+                peerInvalid = true;
+            }
+            if (peerInvalid) break;
+        }
         if (!openChannel(&channels[0], options.dummyListen, options.dummyPeer,
-                         options.windowSize)) break;
+                         options.windowSize, options.ignoreUdpConnReset)) break;
         opened[0] = true;
         if (!openChannel(&channels[1], options.realListen, options.realPeer,
-                         options.windowSize)) break;
+                         options.windowSize, options.ignoreUdpConnReset)) break;
         opened[1] = true;
         if (!openChannel(&channels[2], options.virtualListen, options.virtualPeer,
-                         options.windowSize)) break;
+                         options.windowSize, options.ignoreUdpConnReset)) break;
         opened[2] = true;
 
 #ifdef _WIN32
@@ -396,6 +911,22 @@ int main(int argc, char** argv) {
                     (unsigned)channels[2].peer.port);
         std::printf("window=%lu timeout=%lu ms. Ctrl+C to stop.\n",
                     (unsigned long)options.windowSize, (unsigned long)options.timeoutMs);
+        std::printf("udp-connreset=%s (peer down does not stop the middle layer)\n",
+                    options.ignoreUdpConnReset ? "ignore" : "report");
+        // 统计推送口打不开只关闭统计，不影响转发。
+        if (options.statsIntervalMs > 0) {
+            if (openStatsSink(&statsSink, options.statsPeer,
+                              options.ignoreUdpConnReset)) {
+                std::printf("Stats: push to %s:%u every %lu ms.\n",
+                            options.statsPeer.ip.c_str(),
+                            (unsigned)options.statsPeer.port,
+                            (unsigned long)options.statsIntervalMs);
+            } else {
+                std::fputs("Stats: disabled.\n", stderr);
+            }
+        } else {
+            std::printf("Stats: disabled (--stats-interval-ms=0).\n");
+        }
 
         unsigned char buffer[PACKET_SIZE];
         for (;;) {
@@ -415,6 +946,13 @@ int main(int argc, char** argv) {
             if (wait.tv_usec > 500000) wait.tv_usec = 500000;
             const int ready = select(maxFd + 1, &readSet, NULL, NULL, &wait);
             if (ready < 0) {
+                // 被信号/控制台事件打断时重试；其余错误说明套接字不可用，退出。
+                const int error = lastSocketError();
+#ifdef _WIN32
+                if (error == WSAEINTR) continue;
+#else
+                if (error == EINTR) continue;
+#endif
                 socketError("select");
                 break;
             }
@@ -436,11 +974,19 @@ int main(int argc, char** argv) {
                     reinterpret_cast<char*>(buffer), sizeof(buffer), 0,
                     reinterpret_cast<sockaddr*>(&sender), &senderLength));
                 if (received < 0) {
-#ifdef _WIN32
-                    if (WSAGetLastError() == WSAETIMEDOUT) continue;
-#else
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-#endif
+                    const int error = lastSocketError();
+                    if (isTransientSocketError(error)) {
+                        // 对端没起来或中途消失：只记数，不退出。
+                        ++channels[i].recvErrors;
+                        recordEvent(&stats, clock, start, i, -1, makeHeader(0, 0, 0),
+                                    EV_RECV_ERROR, static_cast<unsigned int>(error),
+                                    0, 0, 0.0);
+                        if (channels[i].recvErrors == 1)
+                            std::printf("%s: recvfrom transient error %d "
+                                        "(peer down?); continuing\n",
+                                        channels[i].name, error);
+                        continue;
+                    }
                     socketError("recvfrom");
                     goto done;
                 }
@@ -450,7 +996,13 @@ int main(int argc, char** argv) {
                                 channels[i].name, received,
                                 (unsigned long)PACKET_SIZE);
                     ++formatErrors;
+                    ++channels[i].formatErrors;
                     ++channels[i].dropped;
+                    // 长度不足 2 B 时读不出网口头，事件里来源/类型/序号留 0。
+                    const Header broken = received >= static_cast<int>(HEADER_SIZE)
+                        ? readHeader(buffer) : makeHeader(0, 0, 0);
+                    recordEvent(&stats, clock, start, i, -1, broken, EV_LENGTH,
+                                static_cast<unsigned int>(received), 0, 0, 0.0);
                     continue;
                 }
 
@@ -468,7 +1020,10 @@ int main(int argc, char** argv) {
                                 channels[i].name, (unsigned)header.source,
                                 (unsigned)header.type, (unsigned)header.sequence);
                     ++formatErrors;
+                    ++channels[i].formatErrors;
                     ++channels[i].dropped;
+                    recordEvent(&stats, clock, start, i, -1, header, EV_COMBO,
+                                0, 0, 0, 0.0);
                     continue;
                 }
                 // 2.3：所有接口报文统一校验 CRC；错误包在进入序号窗口前丢弃。
@@ -481,14 +1036,18 @@ int main(int argc, char** argv) {
                                 crc16ccitt(content(buffer)),
                                 readBigEndian16(content(buffer) + CRC_OFFSET));
                     ++formatErrors;
+                    ++channels[i].formatErrors;
                     ++channels[i].dropped;
                     ++channels[i].crcErrors;
+                    recordEvent(&stats, clock, start, i, -1, header, EV_CRC,
+                                0, 0, 0, 0.0);
                     continue;
                 }
 
                 WindowResult windowed = channels[i].window.accept(
                     header.sequence, buffer, PACKET_SIZE);
                 reportWindow(i, &channels[i], windowed);
+                noteWindow(&channels[i], i, windowed, &stats, clock, start, &header);
                 if (windowed.duplicate) {
                     ++channels[i].dropped;
                     continue;
@@ -497,15 +1056,39 @@ int main(int argc, char** argv) {
                 for (std::size_t k = 0; k < windowed.deliver.size(); ++k) {
                     const unsigned char* payload = &windowed.deliver[k][0];
                     const Header h = readHeader(payload);
-                    const int exit = chooseExit(i, payload, h, &formatErrors, &options.deploy);
+                    noteType(&channels[i], h);
+                    ExitReject reject = REJECT_NONE;
+                    const int exit = chooseExit(i, payload, h, &formatErrors,
+                                                &channels[i], &options.deploy, &reject);
                     if (exit < 0) {
                         ++channels[i].dropped;
+                        recordEvent(&stats, clock, start, i, -1, h, EV_EXIT,
+                                    static_cast<unsigned int>(reject), 0, 0, 0.0);
                         continue;
                     }
 
                     char senderIp[INET_ADDRSTRLEN];
                     const char* senderText = formatIPv4(sender.sin_addr, senderIp);
-                    if (!sendOnChannel(&channels[exit], payload)) goto done;
+                    int sendError = 0;
+                    const SendResult sent =
+                        sendOnChannel(&channels[exit], payload, &sendError);
+                    if (sent == SEND_FATAL) {
+                        std::fprintf(stderr, "%s: sendto failed: socket error %d\n",
+                                     channels[exit].name, sendError);
+                        goto done;
+                    }
+                    if (sent == SEND_TRANSIENT) {
+                        // 对端暂时不可达：丢这一包，通道继续工作。
+                        ++channels[i].dropped;
+                        ++channels[i].sendErrors;
+                        recordEvent(&stats, clock, start, i, exit, h, EV_SEND_ERROR,
+                                    static_cast<unsigned int>(sendError), 0, 0, 0.0);
+                        if (channels[i].sendErrors == 1)
+                            std::printf("%s: sendto transient error %d "
+                                        "(peer down?); packet dropped\n",
+                                        channels[exit].name, sendError);
+                        continue;
+                    }
                     ++channels[exit].forwarded;
 
 #ifdef _WIN32
@@ -519,6 +1102,10 @@ int main(int argc, char** argv) {
                     const double localMs =
                         std::chrono::duration<double, std::milli>(finish - start).count();
 #endif
+                    const double elapsedUs = localMs * 1000.0;
+                    channels[i].latency.add(elapsedUs);
+                    recordEvent(&stats, clock, start, i, exit, h, EV_OK, 0, 0, 0,
+                                elapsedUs);
                     std::printf("Forwarded %s/%s seq=%u from %s:%u -> %s(%s:%u) "
                                 "seq=%u; local elapsed=%.6f ms\n",
                                 sourceName(h.source), typeName(h.source, h.type),
@@ -532,16 +1119,43 @@ int main(int argc, char** argv) {
 
                 WindowResult timedOut = channels[i].window.flushTimeout(options.timeoutMs);
                 reportWindow(i, &channels[i], timedOut);
+                noteWindow(&channels[i], i, timedOut, &stats, clock, start, NULL);
                 for (std::size_t k = 0; k < timedOut.deliver.size(); ++k) {
                     const unsigned char* payload = &timedOut.deliver[k][0];
                     const Header h = readHeader(payload);
-                    const int exit = chooseExit(i, payload, h, &formatErrors, &options.deploy);
+                    noteType(&channels[i], h);
+                    ExitReject reject = REJECT_NONE;
+                    const int exit = chooseExit(i, payload, h, &formatErrors,
+                                                &channels[i], &options.deploy, &reject);
                     if (exit < 0) {
                         ++channels[i].dropped;
+                        recordEvent(&stats, clock, start, i, -1, h, EV_EXIT,
+                                    static_cast<unsigned int>(reject), 0, 0, 0.0);
                         continue;
                     }
-                    if (!sendOnChannel(&channels[exit], payload)) goto done;
+                    int sendError = 0;
+                    const SendResult sent =
+                        sendOnChannel(&channels[exit], payload, &sendError);
+                    if (sent == SEND_FATAL) {
+                        std::fprintf(stderr, "%s: sendto failed: socket error %d\n",
+                                     channels[exit].name, sendError);
+                        goto done;
+                    }
+                    if (sent == SEND_TRANSIENT) {
+                        ++channels[i].dropped;
+                        ++channels[i].sendErrors;
+                        recordEvent(&stats, clock, start, i, exit, h, EV_SEND_ERROR,
+                                    static_cast<unsigned int>(sendError), 0, 0, 0.0);
+                        if (channels[i].sendErrors == 1)
+                            std::printf("%s: sendto transient error %d "
+                                        "(peer down?); packet dropped\n",
+                                        channels[exit].name, sendError);
+                        continue;
+                    }
                     ++channels[exit].forwarded;
+                    ++channels[i].timeoutForwards;
+                    // detail=1 表示这是缺号超时后补发的包，耗时不代表转发时延。
+                    recordEvent(&stats, clock, start, i, exit, h, EV_OK, 1, 0, 0, 0.0);
                     std::printf("Forwarded (after timeout) %s/%u seq=%u -> %s:%u\n",
                                 sourceName(h.source), (unsigned)h.type,
                                 (unsigned)h.sequence, channels[exit].peer.ip.c_str(),
@@ -550,19 +1164,46 @@ int main(int argc, char** argv) {
             }
 
             if (ready == 0) {
+                const TickPoint idle = readTick();
                 for (int i = 0; i < 3; ++i) {
                     WindowResult timedOut = channels[i].window.flushTimeout(options.timeoutMs);
                     reportWindow(i, &channels[i], timedOut);
+                    noteWindow(&channels[i], i, timedOut, &stats, clock, idle, NULL);
                     for (std::size_t k = 0; k < timedOut.deliver.size(); ++k) {
                         const unsigned char* payload = &timedOut.deliver[k][0];
                         const Header h = readHeader(payload);
-                        const int exit = chooseExit(i, payload, h, &formatErrors, &options.deploy);
+                        noteType(&channels[i], h);
+                        ExitReject reject = REJECT_NONE;
+                        const int exit = chooseExit(i, payload, h, &formatErrors,
+                                                    &channels[i], &options.deploy, &reject);
                         if (exit < 0) {
                             ++channels[i].dropped;
+                            recordEvent(&stats, clock, idle, i, -1, h, EV_EXIT,
+                                        static_cast<unsigned int>(reject), 0, 0, 0.0);
                             continue;
                         }
-                        if (!sendOnChannel(&channels[exit], payload)) goto done;
+                        int sendError = 0;
+                        const SendResult sent =
+                            sendOnChannel(&channels[exit], payload, &sendError);
+                        if (sent == SEND_FATAL) {
+                            std::fprintf(stderr, "%s: sendto failed: socket error %d\n",
+                                         channels[exit].name, sendError);
+                            goto done;
+                        }
+                        if (sent == SEND_TRANSIENT) {
+                            ++channels[i].dropped;
+                            ++channels[i].sendErrors;
+                            recordEvent(&stats, clock, idle, i, exit, h, EV_SEND_ERROR,
+                                        static_cast<unsigned int>(sendError), 0, 0, 0.0);
+                            if (channels[i].sendErrors == 1)
+                                std::printf("%s: sendto transient error %d "
+                                            "(peer down?); packet dropped\n",
+                                            channels[exit].name, sendError);
+                            continue;
+                        }
                         ++channels[exit].forwarded;
+                        ++channels[i].timeoutForwards;
+                        recordEvent(&stats, clock, idle, i, exit, h, EV_OK, 1, 0, 0, 0.0);
                         std::printf("Forwarded (after timeout) %s/%u seq=%u -> %s:%u\n",
                                     sourceName(h.source), (unsigned)h.type,
                                     (unsigned)h.sequence, channels[exit].peer.ip.c_str(),
@@ -570,11 +1211,24 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+
+            // 定时快照：主循环每轮最多读一次时钟，发送量有上限，
+            // 失败只计数，不重试、不阻塞。
+            if (statsSink.enabled) {
+                const double nowMs = clock.msSinceStart(readTick());
+                if (nowMs - stats.lastSnapshotMs >=
+                    static_cast<double>(options.statsIntervalMs)) {
+                    stats.lastSnapshotMs = nowMs;
+                    pushStats(&statsSink, &stats, channels, options, clock,
+                              formatErrors);
+                }
+            }
         }
         result = 0;
     } while (false);
 
 done:
+    pushStats(&statsSink, &stats, channels, options, clock, formatErrors);
     std::printf("Format errors=%lu; CRC errors=%lu/%lu/%lu; "
                 "received dummy=%lu real=%lu virtual=%lu; "
                 "forwarded dummy=%lu real=%lu virtual=%lu; dropped=%lu/%lu/%lu\n",
@@ -583,6 +1237,26 @@ done:
                 channels[2].received, channels[0].forwarded, channels[1].forwarded,
                 channels[2].forwarded, channels[0].dropped, channels[1].dropped,
                 channels[2].dropped);
+    for (int i = 0; i < 3; ++i) {
+        std::printf("Stats %s: command=%lu ack=%lu result=%lu node=%lu duplicate=%lu "
+                    "resync=%lu gap=%lu missing=%lu timeout_forward=%lu "
+                    "recv_error=%lu send_error=%lu "
+                    "latency_us n=%lu mean=%.3f min=%.3f max=%.3f\n",
+                    channels[i].name, channels[i].commands, channels[i].acks,
+                    channels[i].results,
+                    channels[i].nodeFrames, channels[i].duplicates,
+                    channels[i].resyncs, channels[i].gaps, channels[i].missing,
+                    channels[i].timeoutForwards, channels[i].recvErrors,
+                    channels[i].sendErrors, channels[i].latency.count,
+                    channels[i].latency.meanUs(), channels[i].latency.minUs,
+                    channels[i].latency.maxUs);
+    }
+    std::printf("Stats push: snapshots=%lu sendErrors=%lu encodeErrors=%lu "
+                "eventsSent=%lu eventsDropped=%lu eventsPending=%lu\n",
+                stats.snapshots, stats.sendErrors, stats.encodeErrors,
+                stats.eventsSent, stats.eventsDropped,
+                static_cast<unsigned long>(stats.pending));
+    if (statsSink.enabled) closeSocket(statsSink.sock);
     for (int i = 0; i < 3; ++i) {
         if (opened[i]) closeSocket(channels[i].sock);
     }

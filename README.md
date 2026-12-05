@@ -86,6 +86,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1
 udp_test.exe    [--dummy-local=IP:PORT] [--real-local=IP:PORT] [--virtual-local=IP:PORT]
                 [--dummy-peer=IP:PORT] [--real-peer=IP:PORT] [--virtual-peer=IP:PORT]
                 [--window=N] [--timeout-ms=N] [--deploy=real=1-6;virtual=7-24]
+                [--stats-peer=IP:PORT] [--stats-interval-ms=N]
+                [--udp-connreset=ignore|report]
                 [--config=PATH] [--version]
 udp_sender.exe  [--local=IP:PORT] [--dest=IP:PORT] [--kind=config|cluster|inject]
                 [--mode=per-node|per-link] [--receiver=ID] [--all-links=1]
@@ -103,6 +105,62 @@ for name in udp_receiver udp_test udp_sender; do
   clang++ -std=c++11 -Wall -Wextra -O2 "$name.cpp" -o "$name"
 done
 ```
+
+## 中间层自身统计
+
+中间层把自己转发过程中已经能看到的东西结构化输出，供假负载大系统展示。这部分**不涉及协议变更**：只读网口头和已在校验的字段（包长、来源/类型、CRC、B0、注入源 ID、序号），不解析 75 B 内容区的业务字段，75 B 仍原样转交。
+
+约束：
+
+- 转发路径只做整数自增和定长事件写入，不新增系统调用、不加锁、不起线程。
+- 输出是非阻塞 UDP 定时快照：默认发往 `127.0.0.1:51003`，周期 1000 ms；`--stats-interval-ms=0` 关闭，`--stats-peer=IP:PORT` 改目标。INI 里对应 `stats-peer`、`stats-interval-ms`。
+- 统计口打不开、发送失败、编码失败都只计数，不阻塞、不重试、不影响转发。
+- **计数器始终准确**；事件流水是尽力而为的排障数据，环容量 256，环满覆盖最旧一条并计入 `events_dropped`。
+- 每个周期最多发 1 份计数快照 + 4 个事件数据报，单个数据报不超过 1400 B。
+
+计数快照（`kind=snapshot`）每条通道的字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `received` / `forwarded` / `dropped` | 入口收到、出口发出、丢弃 |
+| `format` / `crc` | 格式错误、CRC 错误 |
+| `command` | 来源 00 的假负载指令（001/010/011） |
+| `ack` / `result` | 100 执行回执、101 业务接收结果 |
+| `node` | 000/001/010 节点报文 |
+| `duplicate` / `resync` / `gap` / `missing` | 旧包或重复包剔除、d=1024 重同步、缺号超时跳包、累计缺失序号数 |
+| `timeout_forward` | 缺号超时后才补发的包数 |
+| `recv_error` / `send_error` | recvfrom / sendto 的可恢复错误次数（对端不可达等） |
+| `latency_us` | 立即转发耗时（recvfrom 调用前到 sendto 返回后），`n`/`mean`/`min`/`max` |
+
+`command`/`ack`/`result`/`node` 按**来源**区分：来源 00 的 001/010/011 是假负载指令，不与节点侧同类型码混计。
+
+事件流水（`kind=events`）每个元素是 11 个数的数组：
+
+```text
+[atMs, input, exit, source, type, seq, status, detail, gapFrom, gapTo, elapsedUs]
+```
+
+- `atMs`：相对启动的毫秒；`input`/`exit`：通道下标（0 假负载、1 实物、2 虚拟，`exit=-1` 表示未转交）。
+- `status`：0 已转发、1 包长错误、2 预留来源/类型、3 CRC 错误、4 旧包或重复包、5 出口选择失败、6 重同步、7 缺号跳包、8 recvfrom 可恢复错误、9 sendto 可恢复错误。
+- `detail`：`status=1` 时为实收字节数；`status=5` 时为拒收原因（1 侧口收到来源 00、2 B0 不是 01/02、3 注入源 ID 归属与 B0 不符、4 侧口类型不合法）；`status=6/7` 时为缺失序号个数；`status=8/9` 时为套接字错误码；`status=0` 时为 1 表示这是缺号超时后补发的包。
+- `elapsedUs`：仅 `status=0` 且 `detail=0` 时有意义。
+
+已验证：本机六场景闭环不受影响（转发 47 包不变）；另用一次性探针注入重复包、缺号、d=1024 重同步、CRC 错误、预留来源、包长错误、B0 非法、源 ID 归属不符、侧口收到来源 00，计数与事件均与预期一致。统计开/关各跑 4 轮，转发时延均值 60 µs 与 68 µs，最大值两组都出现 140～410 µs 抖动，差异落在本机噪声内。
+
+## 对端未启动不再影响中间层
+
+UDP 无连接，对端没起来或中途消失时，本机协议栈会收到 ICMP 端口/主机不可达，Windows 把它报给套接字（典型是 `WSAECONNRESET` 10054）。改动前中间层把 `recvfrom` 的任何非超时错误都当致命错误处理，于是**先启动中间层、对端后启动时，中间层会在第一次转发后退出**。现在分两层处理：
+
+1. **默认从源头关闭该上报**：每条通道和统计口都执行 `WSAIoctl(SIO_UDP_CONNRESET, FALSE)`，ICMP 端口不可达不再变成套接字错误。`--udp-connreset=report`（INI：`udp-connreset=report`）可恢复系统默认上报，用于对照排查。
+2. **兜底按可恢复错误处理**：即使上报没关掉，`recvfrom` / `sendto` 遇到 ICMP 反馈类错误（10054、10052、10065、10051、10060、10035、10004）也只记数、记事件、丢当前这一包，通道继续工作；`select` 被中断（10004）时重试。只有套接字本身不可用、对端地址非法、包长不符等真正故障才退出。
+
+其他行为：
+
+- 对端地址非法现在在启动时就检查并报错退出，不再等到转发时才发现。
+- 发送失败的包仍然消耗一个出口序号，避免同一序号承载两份内容；接收侧会看到缺号并按 4.3 处理。
+- 真实故障仍然会退出：绑定失败、套接字不可用等依旧致命。
+
+已验证：中间层单独启动、对端全部未启动时注入 13 个异常与正常报文，中间层保持运行（默认模式下 `recv_error`/`send_error` 均为 0；`report` 模式下 `recv_error` 分别为 real=4、virtual=1 且进程存活）；随后对端上线，转发立即恢复。六场景闭环仍全部通过（转发 47 包）。
 
 ## 联调验证记录
 
@@ -140,5 +198,6 @@ done
 5. 回执 B3"原请求类型 1/2/3"与类型码 000~101 无映射说明，当前按 1=分簇、2=配置、3=注入 映射；状态仅 4 种，无法定位部分失败条目。
 6. 5.3 的结果字段没有回执指令号，当前用 ACK 建立"(源 ID, 业务序号) → 指令号"映射；结果先到时缓存等 ACK，超时未匹配则报"未取得交付结果"。
 7. V2.1 已给出 `L=0x3A` 与 0x82 空口帧布局，CRC 样值也已落地；中间层选出口仍需按当前无线下一跳和作用范围细化，当前侧口报文仍一律送另一侧。
+8. 文档没有定义两侧向假负载上报汇总数据的报文：3.3.1 要求统计实测丢包 `Dᵢ/Nᵢ`、5.4 要求端到端统计，但只规定了算法，未规定谁上报、报在哪些字段；类型码 110、111 仍为预留，回送假负载口的只有 100 和 101，2.1 中 010 的"状态上报"属于节点间自组网报文（中间层送另一侧，不送假负载）。当前实现不解析、不接收汇总数据。后续若补充，建议占用 110 定义"汇总上报"（B0 报告侧、批次号、分片序号、记录区，CRC 规则不变），中间层按 100/101 的同一规则回送假负载口，并同步 OMNeT++ 统一接入模块与实物侧适配程序、升级协议版本号。在此之前只展示配置丢包档，实测比例按 3.3.1 显示"无样本"。
 
 旧版 UDP 转发时延测量记录见 [时延.md](时延.md) 与 [Win7 手动测试说明](Win7手动测试说明.md)，它们是 2026-10-30 的历史结果，与本协议实现的启动脚本不同。
