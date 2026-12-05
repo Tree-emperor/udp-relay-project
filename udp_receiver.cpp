@@ -1,4 +1,4 @@
-// 节点侧对端模拟：按 2026-11-28 联调稿接收中间层转交的 77 B 报文，
+// 节点侧对端模拟：按 V2.1 联调稿接收中间层转交的 77 B 报文，
 // 对配置类回 100 执行回执，对净业务注入回 100 受理回执 + 101 最终接收结果。
 // 默认作为虚拟侧 OMNeT++ 接入对端：127.0.0.1:51002（中间层虚拟口 50002）。
 #include "udp_common.h"
@@ -62,6 +62,7 @@ void buildAck(unsigned char* packet, unsigned char side, unsigned short identifi
         p[7] = sourceId;
         writeBigEndian16(p + 8, flowSequence);
     }
+    writeCrc(p);
     writeHeader(packet, side, TYPE_ACK, sequence);
 }
 
@@ -71,8 +72,9 @@ void buildResult(unsigned char* packet, unsigned char side,
                  const unsigned char* request, unsigned short flowSequence,
                  unsigned short sequence) {
     const unsigned char* source = content(request);
-    const unsigned int length = source[5] < (CONTENT_SIZE - 7) ?
-                                source[5] : static_cast<unsigned int>(CONTENT_SIZE - 7);
+    // 本版净业务固定 0x3A；非法长度在调用方已回状态 1，这里再夹一次防止越界。
+    const unsigned int length = source[5] < PAYLOAD_SIZE ?
+                                source[5] : static_cast<unsigned int>(PAYLOAD_SIZE);
     std::memset(packet, 0, PACKET_SIZE);
     unsigned char* p = content(packet);
     p[0] = side;
@@ -82,6 +84,7 @@ void buildResult(unsigned char* packet, unsigned char side,
     writeBigEndian16(p + 4, flowSequence);
     p[6] = static_cast<unsigned char>(length);
     std::memcpy(p + 7, source + 6, length);
+    writeCrc(p);
     writeHeader(packet, side, TYPE_RESULT, sequence);
 }
 
@@ -97,10 +100,12 @@ bool parseLinkRows(const unsigned char* request, unsigned char receiver,
                    std::set<unsigned char>* senders) {
     if (receiver < 7 || receiver > 24) return false;
     const unsigned char count = request[5];
-    if (count < 1 || count > 23) return false;
+    if (count < 1 || count > 22) return false;
     for (unsigned int i = 0; i < count; ++i) {
         const unsigned char id = request[6 + 3 * i];
         if (id < 7 || id > 24 || id == receiver) return false;
+        // 3.2：逐链路模式下 D 的低 3 bit 必须为 000。
+        if ((request[8 + 3 * i] & 0x07) != 0) return false;
         if (!senders->insert(id).second) return false;
     }
     return true;
@@ -289,6 +294,14 @@ int main(int argc, char** argv) {
                         (unsigned)header.type);
             continue;
         }
+        // 2.3：CRC 错误只记日志并丢弃，不执行、不生成成功回执。
+        if (!checkCrc(content(packet))) {
+            std::printf("Ignore CRC error combo=%s/%u seq=%u expected=%04X actual=%04X\n",
+                        sourceName(header.source), (unsigned)header.type,
+                        (unsigned)header.sequence, crc16ccitt(content(packet)),
+                        readBigEndian16(content(packet) + CRC_OFFSET));
+            continue;
+        }
         ++received;
         printRequest(sideName, header, packet);
 
@@ -350,11 +363,22 @@ int main(int argc, char** argv) {
                     }
                 }
             } else {
-                if (count < expectNodes) status = 3;
+                // 3.2：按节点模式的丢包档 110/111 预留，整批参数错误。
+                bool reservedLoss = false;
+                for (unsigned int i = 0; i < count; ++i)
+                    if ((request[8 + 3 * i] & 0x07) > 5) reservedLoss = true;
+                if (reservedLoss) status = 1;
+                else if (count < expectNodes) status = 3;
                 else records = count;
             }
         } else if (requestType == 3) {
             injectedSource = request[3];
+            // 3.4：本版净业务固定 58 B；长度不符回参数错误且不生成结果。
+            if (request[5] != PAYLOAD_LENGTH) {
+                status = 1;
+                std::printf("[%s] inject batch=%u invalid length=0x%02X\n",
+                            sideName, (unsigned)identifier, (unsigned)request[5]);
+            }
         }
 
         // 5.3：结果允许先于回执到达；默认仍按先 ACK 再 RESULT 发送。

@@ -1,4 +1,4 @@
-// 假负载：按 2026-11-28 联调稿向中间层假负载口下发 77 B 测试指令，
+// 假负载：按 V2.1 联调稿向中间层假负载口下发 77 B 测试指令，
 // 并接收节点侧回送的执行回执（100）与最终接收结果（101）。
 //   假负载本地 127.0.0.1:51000 -> 中间层假负载口 127.0.0.1:50000
 #include "udp_common.h"
@@ -36,6 +36,7 @@ void printUsage(const char* program) {
         "  --interval-ms=N    发包间隔 (default 100)\n"
         "  --src=ID           inject 的业务源节点 ID (default 22)\n"
         "  --dst=ID           inject 的最终目的地址 (default 8)\n"
+        "  --side=real|virtual   inject 的执行侧 B0 (default virtual)\n"
         "  --timeout-ms=N     等待回执上限 (default 2500)\n"
         "  --version          打印协议版本后退出\n", program);
 }
@@ -76,8 +77,10 @@ void buildConfig(unsigned char* packet, unsigned short batch, unsigned short seq
         unsigned char* record = p + 6 + 3 * i;
         record[0] = static_cast<unsigned char>(7 + i);  // 虚拟节点 ID 7~24
         record[1] = 0xB4;  // SNR 档 5 + 有效 + 时延高 4 bit (0100)
-        record[2] = 0xB0;  // 时延低 2 bit (10) + 有效 + 状态 10（预设可用）
+        // 5.1 样例：10 号节点接收丢包率 15%（档 5），其余 0 %。
+        record[2] = (7 + i == 10) ? 0xB3 : 0xB0;
     }
+    writeCrc(p);
     writeHeader(packet, SOURCE_DUMMY, TYPE_OAM, sequence);
 }
 
@@ -92,7 +95,8 @@ void buildLinkConfig(unsigned char* packet, unsigned short batch,
     p[3] = 0x01;
     p[4] = receiver;
     unsigned char count = 0;
-    for (unsigned int id = 7; id <= 24 && count < 23; ++id) {
+    // 3.3：单包最多 22 条记录（B6~B71），18 个虚拟节点时每行 17 条。
+    for (unsigned int id = 7; id <= 24 && count < 22; ++id) {
         if (static_cast<unsigned char>(id) == receiver) continue;
         unsigned char* record = p + 6 + 3 * count;
         record[0] = static_cast<unsigned char>(id);
@@ -101,13 +105,13 @@ void buildLinkConfig(unsigned char* packet, unsigned short batch,
         ++count;
     }
     p[5] = count;
+    writeCrc(p);
     writeHeader(packet, SOURCE_DUMMY, TYPE_OAM, sequence);
 }
 
 // 3.4 分簇配置 00/001：B0 执行侧，B1~B2 指令号，B3 条数 N，
 // B4 起每条 2 B：节点 ID + (簇 ID << 4 | 角色)。
-// 自动分配：节点 7 起连续 N 个，按 clusterCount 分簇，每簇首个为工作簇头、
-// 第二个为备份簇头，其余为普通节点。
+// 5.5 校验样本：节点 7～24 连续六个一簇，编入 B/C/D（簇 1～3），均为普通成员。
 void buildCluster(unsigned char* packet, unsigned short commandId,
                   unsigned short sequence, unsigned char nodeCount,
                   unsigned char clusterCount) {
@@ -117,33 +121,36 @@ void buildCluster(unsigned char* packet, unsigned short commandId,
     writeBigEndian16(p + 1, commandId);
     p[3] = nodeCount;
     if (clusterCount == 0) clusterCount = 1;
-    const unsigned int perCluster = nodeCount / clusterCount + 1;
+    const unsigned int perCluster =
+        (static_cast<unsigned int>(nodeCount) + clusterCount - 1) / clusterCount;
     for (unsigned int i = 0; i < nodeCount; ++i) {
-        const unsigned char cluster = static_cast<unsigned char>((i / perCluster) % clusterCount);
-        const unsigned int position = i % perCluster;
-        const unsigned char role = position == 0 ? ROLE_WORKING_HEAD :
-                                   (position == 1 ? ROLE_BACKUP_HEAD : ROLE_MEMBER);
+        const unsigned char cluster =
+            static_cast<unsigned char>(i / perCluster + 1);
         p[4 + 2 * i] = static_cast<unsigned char>(7 + i);
-        p[5 + 2 * i] = static_cast<unsigned char>((cluster << 4) | role);
+        p[5 + 2 * i] = static_cast<unsigned char>((cluster << 4) | ROLE_MEMBER);
     }
+    writeCrc(p);
     writeHeader(packet, SOURCE_DUMMY, TYPE_NETWORK, sequence);
 }
 
 // 3.4 净业务注入：B0 执行侧、B1~B2 指令号、B3 源 ID、B4 目的、
-// B5 净业务长度 L=60，B6 起 60 B 原始字节（5.2 例子：58 个 0x41 + 42 00）。
+// B5 净业务长度 L=0x3A，B6~B63 为 58 B 原始字节，B64~B72 填 0。
+// 5.2 样例净业务：40 个 41 + A1..B0 + 42 00。
 void buildInject(unsigned char* packet, unsigned short commandId,
                  unsigned char sourceId, unsigned char destinationId,
-                 unsigned short sequence) {
+                 unsigned char side, unsigned short sequence) {
     std::memset(packet, 0, PACKET_SIZE);
     unsigned char* p = content(packet);
-    p[0] = SIDE_VIRTUAL;
+    p[0] = side;
     writeBigEndian16(p + 1, commandId);
     p[3] = sourceId;
     p[4] = destinationId;
-    p[5] = 60;
-    for (int i = 0; i < 60; ++i) p[6 + i] = 0x41;
-    p[6 + 58] = 0x42;
-    p[6 + 59] = 0x00;
+    p[5] = PAYLOAD_LENGTH;
+    for (unsigned int i = 0; i < 40; ++i) p[6 + i] = 0x41;
+    for (unsigned int i = 0; i < 16; ++i) p[46 + i] = static_cast<unsigned char>(0xA1 + i);
+    p[62] = 0x42;
+    p[63] = 0x00;
+    writeCrc(p);
     writeHeader(packet, SOURCE_DUMMY, TYPE_INJECT, sequence);
 }
 
@@ -258,7 +265,7 @@ void handleResult(const unsigned char* payload,
                 "flow-seq=%u length=%u payload=",
                 sourceName(payload[0] >> 6), (unsigned)sourceId, (unsigned)p[2],
                 (unsigned)p[3], (unsigned)flowSequence, length);
-    for (unsigned int i = 0; i < length && i < CONTENT_SIZE - 7; ++i)
+    for (unsigned int i = 0; i < length && i < PAYLOAD_SIZE; ++i)
         std::printf("%02X", p[7 + i]);
     std::putchar('\n');
 
@@ -301,6 +308,7 @@ int main(int argc, char** argv) {
     unsigned long seqBase = 0;
     unsigned long sourceId = 22;
     unsigned long destinationId = 8;
+    unsigned char injectSide = SIDE_VIRTUAL;
     unsigned long timeoutMs = 2500;
 
     for (int i = 1; i < argc; ++i) {
@@ -355,6 +363,10 @@ int main(int argc, char** argv) {
             if (!parseNumber(value, &sourceId) || sourceId > 255) return 1;
         } else if (key == "--dst") {
             if (!parseNumber(value, &destinationId) || destinationId > 255) return 1;
+        } else if (key == "--side") {
+            if (value == "real") injectSide = SIDE_REAL;
+            else if (value == "virtual") injectSide = SIDE_VIRTUAL;
+            else return 1;
         } else if (key == "--timeout-ms") {
             if (!parseNumber(value, &timeoutMs)) return 1;
         } else {
@@ -416,8 +428,8 @@ int main(int argc, char** argv) {
         if (kind == KIND_INJECT) {
             type = TYPE_INJECT;
             buildInject(packet, id, static_cast<unsigned char>(sourceId),
-                        static_cast<unsigned char>(destinationId), sequence);
-            expected[id].assign(content(packet) + 6, content(packet) + 6 + 60);
+                        static_cast<unsigned char>(destinationId), injectSide, sequence);
+            expected[id].assign(content(packet) + 6, content(packet) + 6 + PAYLOAD_SIZE);
             states[id].commandId = id;  // 无回执时也要能报告“未取得交付结果”
         } else if (kind == KIND_CLUSTER) {
             type = TYPE_NETWORK;
@@ -492,6 +504,13 @@ int main(int argc, char** argv) {
         if (!validCombo(header.source, header.type)) {
             std::printf("Ignore invalid response combo %u/%u\n", (unsigned)header.source,
                         (unsigned)header.type);
+            continue;
+        }
+        if (!checkCrc(content(packet))) {
+            std::printf("Ignore CRC error response combo=%s/%u seq=%u expected=%04X actual=%04X\n",
+                        sourceName(header.source), (unsigned)header.type,
+                        (unsigned)header.sequence, crc16ccitt(content(packet)),
+                        readBigEndian16(content(packet) + CRC_OFFSET));
             continue;
         }
         char fromIp[INET_ADDRSTRLEN];

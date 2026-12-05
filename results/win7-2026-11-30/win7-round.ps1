@@ -38,7 +38,7 @@ Finish-One $inject 15000
 $configText = [System.IO.File]::ReadAllText((Join-Path $run 'dummy-config.log'))
 $injectText = [System.IO.File]::ReadAllText((Join-Path $run 'dummy-inject.log'))
 $configOk = $configText -match 'ACK source=virtual.*status=0\(success\).*records=18' -and $configText -match 'Responses: 1/1'
-$injectOk = $injectText -match 'ACK source=virtual.*request=3.*status=0\(success\)' -and $injectText -match 'RESULT source=virtual.*length=60' -and $injectText -match 'Responses: 2/2'
+$injectOk = $injectText -match 'ACK source=virtual.*request=3.*status=0\(success\)' -and $injectText -match 'RESULT source=virtual.*length=58' -and $injectText -match 'Responses: 2/2'
 
 Stop-Process -Id $node.Process.Id -Force -ErrorAction SilentlyContinue
 Stop-Process -Id $middle.Process.Id -Force -ErrorAction SilentlyContinue

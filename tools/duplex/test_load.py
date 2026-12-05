@@ -15,8 +15,13 @@ with tempfile.TemporaryDirectory() as d, socket.socket(2,2) as u:
                 b,addr=u.recvfrom(100)
                 assert b==sample
             send('2')
-            for frame in [bytes([160,0,2,0,21,1,0,0,18]),bytes([168,1,2,9,10,10,1,2,60]),bytes([128,2])]:
-                u.sendto(frame.ljust(77,b'\0'),addr)
+            # 节点侧报文同样带 CRC-16/CCITT-FALSE（B0~B72，B73~B74 高字节在前）。
+            for frame in [
+                bytes.fromhex('a00002001501000012000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f1e2'),
+                bytes.fromhex('a8010203090900053a41414141414141414141414141414141414141414141414141414141414141414141414141414141a1a2a3a4a5a6a7a8a9aaabacadaeafb042000000000000000000723f'),
+                bytes.fromhex('8002820107000000000003090005ff0000414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141418c04'),
+            ]:
+                u.sendto(frame,addr)
             time.sleep(.6)
             out=(Path(d)/'out').read_bytes()
             assert b'ACK ' in out and b'RESULT ' in out and b'.bin' in out

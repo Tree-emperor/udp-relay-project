@@ -50,7 +50,7 @@ try {
 
     $injectText = Run-Dummy 'inject' '--kind=inject --batch=25 --src=22 --dst=8 --count=1 --seq-base=20 --timeout-ms=2500'
     $injectOk = $injectText -match 'ACK source=virtual.*request=3\(payload-inject\).*status=0\(success\)' -and
-                $injectText -match 'RESULT source=virtual.*length=60' -and
+                $injectText -match 'RESULT source=virtual.*length=58' -and
                 $injectText -match 'MATCH cmd=25 .*bytes=PASS' -and
                 $injectText -match 'Responses: 2/2'
 
@@ -83,7 +83,7 @@ try {
     } | Sort-Object)
     $stats = if ($elapsed.Count -gt 0) { $elapsed | Measure-Object -Minimum -Maximum -Average } else { $null }
     $text = @(
-        'Middle-layer protocol round (2026-11-28 draft)',
+        'Middle-layer protocol round (V2.1 58B, CRC-16/CCITT-FALSE)',
         ('Config ACK: {0}; Cluster ACK: {1}; Link ACK: {2}; Inject MATCH: {3}' -f $configOk, $clusterOk, $linkOk, $injectOk),
         ('Result-before-ACK: {0}; Missing-result reported: {1}' -f $reverseOk, $missingOk),
         ('Forwarded datagrams: {0}' -f $matches.Count),

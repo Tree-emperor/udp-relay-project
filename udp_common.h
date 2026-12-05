@@ -99,7 +99,7 @@ inline const char* formatIPv4(in_addr address, char* buffer) {
 }
 
 // ---------------------------------------------------------------------------
-// 中间层软件协议（2026-11-28 联调稿）
+// 中间层软件协议（V2.1 · 58 B 定长业务 联调稿）
 // 每个 UDP 数据报固定 77 B = 2 B 网口头 + 75 B 内容区。
 // 网口头 H = (来源 << 14) | (类型 << 11) | 网口传输序号，按网络字节序传输（高字节在前）。
 //   bit15~14 来源：00 假负载 / 01 实物侧 / 10 虚拟侧 / 11 预留
@@ -111,6 +111,11 @@ namespace midproto {
 static const std::size_t HEADER_SIZE = 2;
 static const std::size_t CONTENT_SIZE = 75;
 static const std::size_t PACKET_SIZE = 77;
+static const std::size_t CRC_OFFSET = 73;             // 内容区 B73
+static const std::size_t CRC_SIZE = 2;
+static const std::size_t PAYLOAD_SIZE = 58;           // 0x3A，本版净业务长度
+static const std::size_t PROJECT_HEADER_SIZE = 15;    // 0x82 空口帧的协议字段 B0~B14
+static const unsigned char PAYLOAD_LENGTH = 0x3a;
 static const unsigned short SEQUENCE_MASK = 0x07ff;  // 11 bit
 
 // 文中示例端口，运行时可用命令行参数覆盖。
@@ -213,7 +218,7 @@ inline const char* typeName(unsigned char source, unsigned char type) {
 }
 
 // 1.2：同一次联调各方使用同一协议版本，并在启动日志中记录。
-static const char* PROTOCOL_VERSION = "2026-11-28-draft1";
+static const char* PROTOCOL_VERSION = "V2.1-58B-2026-12-04";
 
 inline const char* requestTypeName(unsigned char requestType) {
     switch (requestType) {
@@ -460,6 +465,33 @@ inline unsigned short readBigEndian16(const unsigned char* p) {
 inline void writeBigEndian16(unsigned char* p, unsigned short value) {
     p[0] = static_cast<unsigned char>((value >> 8) & 0xff);
     p[1] = static_cast<unsigned char>(value & 0xff);
+}
+
+// 2.3 全部接口报文的 CRC-16/CCITT-FALSE（IBM-3740）。
+// 多项式 0x1021，初值 0xFFFF，输入/输出不反射，最终异或 0x0000。
+// 覆盖内容区 B0~B72 共 73 B；B73 写高字节，B74 写低字节。
+// 自检："123456789" -> 0x29B1。
+inline unsigned short crc16ccitt(const unsigned char* content) {
+    unsigned short crc = 0xffff;
+    for (std::size_t i = 0; i < CRC_OFFSET; ++i) {
+        crc = static_cast<unsigned short>(
+            crc ^ static_cast<unsigned short>(static_cast<unsigned short>(content[i]) << 8));
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 0x8000)
+                ? static_cast<unsigned short>((crc << 1) ^ 0x1021)
+                : static_cast<unsigned short>(crc << 1);
+        }
+    }
+    return crc;
+}
+
+inline void writeCrc(unsigned char* content) {
+    const unsigned short crc = crc16ccitt(content);
+    writeBigEndian16(content + CRC_OFFSET, crc);
+}
+
+inline bool checkCrc(const unsigned char* content) {
+    return readBigEndian16(content + CRC_OFFSET) == crc16ccitt(content);
 }
 
 // 4.3 序号、乱序与会话启动。每条有向通道各自维护一套。

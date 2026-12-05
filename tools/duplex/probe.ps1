@@ -74,6 +74,20 @@ try {
         $b[$i] = $number -shr 8
         $b[$i+1] = $number -band 255
     }
+    # CRC-16/CCITT-FALSE：多项式 0x1021、初值 0xFFFF、不反射、异或 0x0000。
+    # 覆盖 75 B 内容区的 B0~B72，结果写入 B73~B74（高字节在前）。
+    function Get-Crc16($content) {
+        $crc = 0xFFFF
+        for ($i=0; $i -lt 73; $i++) {
+            $crc = $crc -bxor ([int]$content[$i] -shl 8)
+            for ($bit=0; $bit -lt 8; $bit++) {
+                if ($crc -band 0x8000) { $crc = (($crc -shl 1) -bxor 0x1021) -band 0xFFFF }
+                else { $crc = ($crc -shl 1) -band 0xFFFF }
+            }
+        }
+        return $crc
+    }
+    function Set-Crc16($b) { Put16 $b 75 (Get-Crc16 ($b[2..76])) }
     function HexBytes($hex) {
         $hex = $hex -replace '[ -]', ''
         return ,([byte[]](0..($hex.Length/2-1) | ForEach-Object { [Convert]::ToByte($hex.Substring(2*$_,2),16) }))
@@ -84,9 +98,10 @@ try {
         $id = U16 $tx 3
         if ($sent.ContainsKey("$req/$id")) { Write-Warning "重复编号 $id，按原号发送，对端可能去重。" }
         Put16 $tx 0 (($req -shl 11) -bor $seq)
+        Set-Crc16 $tx
         [void]$u.Send($tx,77,$loop,50000)
         $sent["$req/$id"] = $true
-        Show "TX 假负载 类型=$req 编号=$id HEX $([BitConverter]::ToString($tx))"
+        Show "TX 假负载 类型=$req 编号=$id CRC已重算 HEX $([BitConverter]::ToString($tx))"
         return (($seq+1) -band 2047)
     }
     function Menu {
@@ -96,6 +111,12 @@ try {
         $hex = [BitConverter]::ToString($b)
         [IO.File]::AppendAllText("$dir\probe.log","RX HEX $hex"+[Environment]::NewLine)
         if ($b.Length -ne 77) { Show "包长异常 $($b.Length)"; return }
+        $expectedCrc = Get-Crc16 ($b[2..76])
+        $actualCrc = U16 $b 75
+        if ($expectedCrc -ne $actualCrc) {
+            Show "RX CRC错误 expected=$('{0:X4}' -f $expectedCrc) actual=$('{0:X4}' -f $actualCrc)，丢弃"
+            return
+        }
         $h = U16 $b 0
         $kind = ($h -shr 11) -band 7
         $seq = $h -band 2047
@@ -108,7 +129,7 @@ try {
                 $status = [int]$b[6]
                 $count = U16 $b 7
                 $name = @{1='分簇';2='SNR/时延';3='业务注入'}[$req]
-                $state = @{0='成功';1='失败';3='配置不完整'}[$status]
+                $state = @{0='成功';1='参数错误';2='未就绪';3='配置不完整'}[$status]
                 $match = if ($sent.ContainsKey("$req/$id")) { '匹配已发指令' } else { '未匹配' }
                 $extra = ''
                 if ($req -eq 3 -and !$status) { $extra = "源=$($b[9]) 业务序号=$(U16 $b 10)" }
@@ -116,21 +137,21 @@ try {
             } else {
                 $n = [int]$b[8]
                 Show "$prefix RESULT 源=$($b[3]) 接收=$($b[4]) 目的=$($b[5]) 业务序号=$(U16 $b 6) 长度=$n"
-                if ($n -gt 68) { Show '长度越界'; return }
+                if ($n -gt 58) { Show '长度越界'; return }
                 Show "净业务 HEX $([BitConverter]::ToString($b,9,$n))"
             }
         } elseif ($port -eq 50001 -and $kind -le 2) {
             $label = @('普通业务','建网控制','运维')[$kind]
             $file = "rx-$([guid]::NewGuid().ToString('N')).bin"
             [IO.File]::WriteAllBytes("$dir\$file",[byte[]]$b[2..76])
-            Show "$prefix 类型=$kind $label 项目报文=75字节 CRC未校验 文件=$file"
+            Show "$prefix 类型=$kind $label 项目报文=75字节 CRC=OK 文件=$file"
             Show "项目 HEX $([BitConverter]::ToString($b,2))"
         } else { Show "$prefix 通道或字段异常 类型=$kind 端口=$port" }
     }
     $samples = @(
-'08 00 02 00 15 12 07 10 08 10 09 10 0A 10 0B 10 0C 10 0D 20 0E 20 0F 20 10 20 11 20 12 20 13 30 14 30 15 30 16 30 17 30 18 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00'
-'10 01 02 00 01 00 00 12 07 B4 B0 08 B4 B0 09 B4 B0 0A B4 B0 0B B4 B0 0C B4 B0 0D B4 B0 0E B4 B0 0F B4 B0 10 B4 B0 11 B4 B0 12 B4 B0 13 B4 B0 14 B4 B0 15 B4 B0 16 B4 B0 17 B4 B0 18 B4 B0 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00'
-'18 02 02 00 19 09 0A 3C 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 42 00 00 00 00 00 00 00 00 00 00'
+'08 00 02 00 15 12 07 10 08 10 09 10 0A 10 0B 10 0C 10 0D 20 0E 20 0F 20 10 20 11 20 12 20 13 30 14 30 15 30 16 30 17 30 18 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 43 60'
+'10 01 02 00 01 00 00 12 07 B4 B0 08 B4 B0 09 B4 B0 0A B4 B3 0B B4 B0 0C B4 B0 0D B4 B0 0E B4 B0 0F B4 B0 10 B4 B0 11 B4 B0 12 B4 B0 13 B4 B0 14 B4 B0 15 B4 B0 16 B4 B0 17 B4 B0 18 B4 B0 00 00 00 00 00 00 00 00 00 00 00 00 00 F0 6D'
+'18 02 02 00 19 09 0A 3A 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 A1 A2 A3 A4 A5 A6 A7 A8 A9 AA AB AC AD AE AF B0 42 00 00 00 00 00 00 00 00 00 00 B8 FB'
     )
     # Console.ReadLine on a worker thread keeps UDP processing active during user input.
     Add-Type 'public static class MenuInput { public static System.Threading.Tasks.Task<string> Next() { return System.Threading.Tasks.Task.Factory.StartNew<string>(() => System.Console.ReadLine()); } }'

@@ -1,4 +1,4 @@
-// 中间层软件：三个 UDP 单播通道，按 2026-11-28 联调稿的 77 B 接口报文转发。
+// 中间层软件：三个 UDP 单播通道，按 V2.1 联调稿的 77 B 接口报文转发。
 //   假负载口  127.0.0.1:50000  <-> 假负载        127.0.0.1:51000
 //   实物口    网卡 IP:50001    <-> 实物工作簇头   簇头 IP:51001
 //   虚拟口    127.0.0.1:50002  <-> OMNeT++ 接入  127.0.0.1:51002
@@ -33,10 +33,11 @@ struct Channel {
     unsigned long received;
     unsigned long forwarded;
     unsigned long dropped;
+    unsigned long crcErrors;
 
     Channel() : sock(INVALID_UDP_SOCKET), name(""), txSequence(0),
                 lastSequence(0), hasSequence(false),
-                received(0), forwarded(0), dropped(0) {}
+                received(0), forwarded(0), dropped(0), crcErrors(0) {}
 };
 
 struct Options {
@@ -470,6 +471,20 @@ int main(int argc, char** argv) {
                     ++channels[i].dropped;
                     continue;
                 }
+                // 2.3：所有接口报文统一校验 CRC；错误包在进入序号窗口前丢弃。
+                // 校验通过后只重编 2 B 网口头，75 B 内容区原样转交。
+                if (!checkCrc(content(buffer))) {
+                    std::printf("Format error: %s CRC error combo=%s/%u seq=%u "
+                                "expected=%04X actual=%04X\n",
+                                channels[i].name, sourceName(header.source),
+                                (unsigned)header.type, (unsigned)header.sequence,
+                                crc16ccitt(content(buffer)),
+                                readBigEndian16(content(buffer) + CRC_OFFSET));
+                    ++formatErrors;
+                    ++channels[i].dropped;
+                    ++channels[i].crcErrors;
+                    continue;
+                }
 
                 WindowResult windowed = channels[i].window.accept(
                     header.sequence, buffer, PACKET_SIZE);
@@ -560,9 +575,11 @@ int main(int argc, char** argv) {
     } while (false);
 
 done:
-    std::printf("Format errors=%lu; received dummy=%lu real=%lu virtual=%lu; "
+    std::printf("Format errors=%lu; CRC errors=%lu/%lu/%lu; "
+                "received dummy=%lu real=%lu virtual=%lu; "
                 "forwarded dummy=%lu real=%lu virtual=%lu; dropped=%lu/%lu/%lu\n",
-                formatErrors, channels[0].received, channels[1].received,
+                formatErrors, channels[0].crcErrors, channels[1].crcErrors,
+                channels[2].crcErrors, channels[0].received, channels[1].received,
                 channels[2].received, channels[0].forwarded, channels[1].forwarded,
                 channels[2].forwarded, channels[0].dropped, channels[1].dropped,
                 channels[2].dropped);
