@@ -23,7 +23,7 @@ void printUsage(const char* program) {
         "  --side=virtual|real     节点侧来源 (default virtual)\n"
         "  --local=IP:PORT         本端点     (default 127.0.0.1:51002)\n"
         "  --peer=IP:PORT          中间层侧   (default 127.0.0.1:50002)\n"
-        "  --quiet-ms=N            静默多久后退出 (default 2000)\n"
+        "  --quiet-ms=N            静默多久后退出 (default 3600000，即 1 小时)\n"
         "  --expect-nodes=N        分簇表应收到的条数 (default 18)\n"
         "  --seq-base=N            首包网口序号 (default 0)，多进程接力时用于续号\n"
         "  --result-first=1        先发 101 再发 100，验证假负载的结果缓存\n"
@@ -156,7 +156,8 @@ int main(int argc, char** argv) {
     bool virtualSide = true;
     Endpoint local("127.0.0.1", VIRTUAL_PEER_PORT);
     Endpoint peer("127.0.0.1", VIRTUAL_LISTEN_PORT);
-    unsigned long quietMs = 2000;
+    // 默认 1 小时：联调时节点需常驻，避免 2 秒无流量就退出导致后续轮次无回执。
+    unsigned long quietMs = 3600000;
     unsigned long expectNodes = 18;
     unsigned long seqBase = 0;
     bool resultFirst = false;
